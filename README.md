@@ -8,21 +8,20 @@
 [![Current Version](https://img.shields.io/badge/version-0.4.1-green.svg)](https://github.com/machinelearningZH/hybrid-search-eval)
 <a href="https://github.com/astral-sh/ruff"><img alt="linting - Ruff" class="off-glb" loading="lazy" src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json"></a>
 
-Benchmark embedding models for hybrid retrieval with BM25 and vector search. The
-tool evaluates local Sentence Transformers and OpenRouter embedding models
-against an [MTEB 2.x](https://github.com/embeddings-benchmark/mteb)
-retrieval dataset using Weaviate.
+Compare embedding models for hybrid search (keyword search with BM25 plus vector
+search). The tool tests local Sentence Transformers models and OpenRouter API
+models on any [MTEB 2.x](https://github.com/embeddings-benchmark/mteb) retrieval
+dataset using Weaviate.
 
-It reports MRR@K and Hit Rate@K for evaluated model/alpha pairs, with
-corpus-embedding latency and process-memory estimates where available.
+For each model and search blend (`alpha`), it measures search quality (MRR@K and
+Hit Rate@K), document embedding speed, and approximate RAM usage.
 
 ![Example evaluation dashboard](_imgs/05_dashboard.png)
 
 ## Install
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone
-the project and create its Python 3.12 environment. Run commands from the
-repository root:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), clone the
+repository, and create the Python 3.12 environment from the repository root:
 
 ```bash
 git clone https://github.com/machinelearningZH/hybrid-search-eval.git
@@ -30,19 +29,12 @@ cd hybrid-search-eval
 uv sync --locked
 ```
 
-The default environment uses Sentence Transformers 6.x, Transformers 5.19.0,
-and torchvision without PyLate. EmbeddingGemma 2 requires torchvision to load
-its processor, including for text embeddings. Transformers 5.19.0 adds model
-support; its exact pin has an approved fixed-date exception to the seven-day
-dependency cooldown.
-Tornado 6.6.1 also has a fixed-date exception for its security fix. Other packages
-retain the cooldown. Model selection remains in `_configs/config.yaml`.
+ColBERT (`embeddings.colbert`) is currently disabled because its upstream
+package (`pylate`) depends on versions with known security issues. Remove
+`embeddings.colbert` from older config files to run the supported backends. See
+[NOTES.md](NOTES.md#dependencies-and-ci) for dependency details.
 
-The evaluation CLI rejects configured ColBERT models because PyLate pins
-vulnerable dependencies. Remove `embeddings.colbert` from existing
-configurations to run the supported embedding backends.
-
-The [Makefile](Makefile) provides shortcuts; run `make help` for all commands:
+The [Makefile](Makefile) provides common shortcuts (run `make help` to see all):
 
 ```bash
 make sync
@@ -54,17 +46,17 @@ make queries INPUT=my_documents.csv ARGS="--provider ollama --num-queries 5"
 make download DATASET=mteb/scifact ARGS="--sample 100"
 ```
 
-`make check` checks formatting, lint, and tests in sequence, stopping on the first failure;
-`make format` applies safe Ruff lint fixes, then formats Python files even if
-some lint issues require manual fixes. Use `make lint` to check remaining issues.
-`ARGS` accepts shell command-line arguments.
+`make check` checks code formatting, linting, and tests in order, stopping on
+the first failure. `make format` applies safe lint fixes and formats Python
+files; run `make lint` to see any remaining issues. Pass extra command-line
+options through `ARGS`.
 
 ## Quick start
 
-The repository includes a small MTEB-format example dataset in `_data/mteb_user`.
-Set `data.mteb_data_dir` in [`_configs/config.yaml`](_configs/config.yaml) to that
-path before running the example. The current configuration selects
-`_data/mteb/NanoBEIR-de`, which is not included in a fresh checkout.
+The repository includes a small example dataset in `_data/mteb_user`. Because
+[`_configs/config.yaml`](_configs/config.yaml) defaults to
+`_data/mteb/NanoBEIR-de` (not included in a fresh clone), point
+`data.mteb_data_dir` to the example dataset first:
 
 ```yaml
 data:
@@ -77,10 +69,10 @@ Then run:
 uv run generate_evals.py
 ```
 
-Results are written to `_results/`; embeddings and evaluation results are cached
-in `_cache_embeddings/` and `_cache_evals/`.
+Outputs are saved to `_results/`. Embeddings and evaluation results are cached
+in `_cache_embeddings/` and `_cache_evals/` so repeated runs stay fast.
 
-A minimal configuration for the included dataset is:
+A minimal config for the included dataset:
 
 ```yaml
 project_id: "my-evaluation"
@@ -98,7 +90,7 @@ embeddings:
   device: "auto" # cpu, cuda, mps, or auto
 
 search:
-  alpha: [0.5, 1.0] # 0.0 = BM25, 1.0 = vector search
+  alpha: [0.5, 1.0] # 0.0 = keyword only (BM25), 1.0 = vector only
   metrics:
     mrr_k: [10]
     hit_rate_k: [10]
@@ -114,52 +106,53 @@ output:
 visualization: {}
 ```
 
-Use a separate configuration with `--config PATH`, and pass
-`--force-recompute` after changing the data or a material retrieval or embedding
-setting.
+Use `--config PATH` to run with a different config file, and pass
+`--force-recompute` if you want to ignore saved caches and recalculate
+everything.
 
 ## Prepare a dataset
 
 ### Generate queries from your documents
 
-`generate_queries.py` accepts CSV or Parquet input with a required `text` column
-and an optional `id` column. It creates `corpus.parquet`, `queries.parquet`, and
-`qrels.parquet` in MTEB format.
+`generate_queries.py` reads a CSV or Parquet file with a required `text` column
+and an optional `id` column, and creates `corpus.parquet`, `queries.parquet`,
+and `qrels.parquet` in MTEB format.
 
-For OpenRouter, create a `.env` file with `OPENROUTER_API_KEY`, then run:
+Using OpenRouter (add `OPENROUTER_API_KEY` to a `.env` file first):
 
 ```bash
 uv run generate_queries.py my_documents.csv
 uv run generate_queries.py corpus.parquet --num-queries 5 --output-dir _data/my_dataset
 ```
 
-With Ollama installed and running, use a local model:
+Using a local Ollama model:
 
 ```bash
 ollama pull llama3.2:latest
 uv run generate_queries.py my_documents.csv --provider ollama --model llama3.2:latest
 ```
 
-`--max-workers` and `--model` override provider-specific configuration values.
-Use `--ollama-url` to override the Ollama endpoint (`http://localhost:11434/v1`).
+`--max-workers` and `--model` override the config file. Use `--ollama-url` to
+change the Ollama address (default: `http://localhost:11434/v1`).
 
-To generate a new query/qrels set from an existing MTEB corpus, use:
+To create a fresh set of queries from an existing MTEB dataset, pass
+`--mteb-input-dir` (the first argument is ignored in this mode):
 
 ```bash
 uv run generate_queries.py ignored --mteb-input-dir _data/mteb/scifact --num-queries 5 --output-dir _data/my_dataset
 ```
 
-This reads all three input Parquet files and validates the existing dataset.
-It replaces the files in the output directory; it does not append to existing
-queries or qrels. The default output directory is `_data/mteb_user`.
+This validates all three existing Parquet files and replaces the files in the
+output folder (default: `_data/mteb_user`) rather than appending to them.
 
-Generated queries follow source-document order and use IDs of the form
-`<source ID>::query_<zero-based position>`, independent of worker completion order.
-`generation_summary.json` records `complete`, `partial`, or `failed` status,
-requested and actual query counts, and source IDs/counts for incomplete documents.
-Only complete generation exits with status 0. Partial generation saves the
-available dataset and exits with status 1; zero generated queries leave existing
-Parquet files unchanged and write only the failed summary.
+Generated queries keep the original document order and use IDs like
+`<source ID>::query_0`. A `generation_summary.json` file records whether the run
+was `complete`, `partial`, or `failed`, along with requested vs. actual query
+counts and any incomplete documents. Only a complete run exits with status 0;
+partial runs save what succeeded and exit with status 1; if zero queries are
+generated, existing Parquet files are left untouched and only the failed summary
+is written. Raw LLM responses and generation parameters are not saved, so store
+them separately if you need a full audit trail.
 
 ### Download an MTEB dataset
 
@@ -169,19 +162,18 @@ uv run download_mteb_datasets.py mteb/scifact --sample 100 --seed 42
 uv run download_mteb_datasets.py mteb/XMarket --language de --split test
 ```
 
-Downloads are stored in `_data/mteb/` by default and include a
-`dataset_manifest.json` with the source revision, selected split/language, and
-sampling details. Select `--language` or `--split` explicitly when repository
-metadata is ambiguous. Dataset names, language codes, and splits in these
-examples depend on upstream availability; they are not verified by local tests.
+Datasets are saved to `_data/mteb/` by default along with a
+`dataset_manifest.json` file recording the revision, language, split, and
+sampling details. Pass `--language` or `--split` when a dataset has more than
+one option. (Dataset names, languages, and splits depend on what is currently on
+Hugging Face.)
 
-`--sample` uses seeded, query-led sampling and can retain more than the requested
-number of documents to preserve positive judgments. With `--sample`, use
-`--query-sample N` to select up to N available queries first. The manifest records
-the supplied revision (default: `main`), not a resolved immutable commit; use
-`--revision` to request a specific revision.
+`--sample` selects queries first using `--seed` and keeps all of their relevant
+documents, so the final corpus may be slightly larger than the requested size.
+Combine it with `--query-sample N` to cap the number of sampled queries first.
+Use `--revision` to request a specific dataset version instead of `main`.
 
-To inspect available retrieval datasets:
+To browse available retrieval datasets:
 
 ```bash
 uv run list_retrieval_datasets.py --benchmark "MTEB(eng, v2)"
@@ -190,122 +182,110 @@ uv run list_retrieval_datasets.py --benchmark "MTEB(de)" --format csv --out retr
 
 ### Required MTEB files
 
-Set `data.mteb_data_dir` to a directory containing these files:
+Point `data.mteb_data_dir` to a folder with these three files:
 
-| File | Required columns |
-| --- | --- |
-| `corpus.parquet` | `id`, `text`; optional `title` |
-| `queries.parquet` | `id`, `text` |
-| `qrels.parquet` | `query-id`, `corpus-id`; optional `score` (defaults to 1) |
+| File              | Required columns                                          |
+| ----------------- | --------------------------------------------------------- |
+| `corpus.parquet`  | `id`, `text` (optional `title`)                           |
+| `queries.parquet` | `id`, `text`                                              |
+| `qrels.parquet`   | `query-id`, `corpus-id` (optional `score`, defaults to 1) |
 
-Tables must be nonempty. Corpus/query IDs must be unique after string
-normalization, text must contain strings, qrels must reference existing IDs,
-and every query must have a positive judgment. Scores must be finite numbers;
-only `score > 0` counts as relevant. Duplicate query/document judgment pairs
-are rejected after ID normalization; clean duplicate rows before evaluation.
+All three tables must be nonempty. Document and query IDs must be unique once
+converted to strings, all `text` values must be strings, every `qrels` row must
+point to existing document and query IDs, and every query must have at least one
+relevant document (`score > 0`). Scores must be finite numbers. Duplicate
+query/document pairs in `qrels` are rejected — clean duplicates before running
+an evaluation.
 
 ## Models and search modes
 
-Model IDs in the configuration and examples are not compatibility guarantees;
-the local tests do not download models or verify provider availability.
-The [2026-11-16 selection notes](NOTES.md#embedding-selection--2026-11-16)
-document the active additions, commercial-use licences, German MTEB/RTEB
-evidence, and manual model runtime checks.
+Model IDs in the config and examples are starting points, not guarantees that
+every model will download or run in your environment. See
+[NOTES.md](NOTES.md#embedding-model-selection) for the current German and
+multilingual model choices, licenses, benchmark evidence, and Apple Silicon
+runtime checks.
 
-- Configure Sentence Transformers under `embeddings.huggingface`. A model entry
-  can be a model ID or a mapping with `model`, prefix options
-  (`use_query_prefix`, `use_passage_prefix`), prompt options
-  (`use_query_prompt`, `use_passage_prompt`), or explicit
-  `query_prompt_name` / `passage_prompt_name`. Explicit prompt names take
-  precedence over the corresponding prompt flags. These options apply only to
-  the Sentence Transformers backend.
-- Configure OpenRouter models under `embeddings.openrouter.models`; they require
-  `OPENROUTER_API_KEY` in `.env`. See the
-  [available embedding models](https://openrouter.ai/models?fmt=cards&output_modalities=embeddings).
-  `embeddings.openrouter.settings.connect_timeout` and `read_timeout` set positive,
-  finite timeouts in seconds (defaults: 10 and 120). Invalid or incomplete
-  embedding responses fail that model's evaluation.
+- **Local models (`embeddings.huggingface`):** List each model as a plain ID or
+  a mapping with `model` and optional text settings:
+  - `use_query_prefix` / `use_passage_prefix` (prepends `"query: "` / `"passage: "`)
+  - `use_query_prompt` / `use_passage_prompt` (uses the model's built-in `"query"` / `"passage"` prompt)
+  - `query_prompt_name` / `passage_prompt_name` (uses a named prompt from the model config; overrides the boolean prompt flags)
+- **OpenRouter models (`embeddings.openrouter.models`):** Require
+  `OPENROUTER_API_KEY` in `.env`. Browse available models on
+  [OpenRouter](https://openrouter.ai/models?fmt=cards&output_modalities=embeddings).
+  You can set `connect_timeout` (default: 10s) and `read_timeout` (default:
+  120s) under `embeddings.openrouter.settings`. Incomplete or invalid API
+  responses fail that model's evaluation.
 
 > [!IMPORTANT]
-> Document text is truncated using `cl100k_base` to `model.max_document_tokens`
-> (512 by default) before both BM25 indexing and embedding. Prefixes are added
-> afterward, and models may truncate again with their own tokenizers. Titles and
-> extra query fields are not used for retrieval.
-
-Lexical retrieval searches only `text`; document IDs do not participate in BM25
-matching.
+> Document text is shortened to `model.max_document_tokens` (default: 512
+> `cl100k_base` tokens) before both BM25 indexing and embedding. Prefixes are
+> added afterward, and models may shorten text further with their own tokenizer.
+> Document titles and extra query columns are not used. Keyword search (BM25)
+> searches `text` only, never document IDs.
 
 > [!CAUTION]
-> Local Sentence Transformers models use `trust_remote_code=True` to support
-> custom architectures. Evaluate the trustworthiness of every model repository
+> Local Sentence Transformers models load with `trust_remote_code=True` so
+> custom model architectures can run. Review and trust every model repository
 > before using it.
 
-## Outputs and interpretation
+## Outputs and how to read them
 
-Runs with results write a CSV, metric charts, and an interactive HTML dashboard.
-Embedding results also produce embedding-time and quality-versus-embedding-latency
-charts; a memory chart requires recorded memory data. The dashboard embeds its
-result data but loads Tailwind CSS from a CDN, so styled viewing needs network
-access. Project and model names are rendered as text, and embedded result JSON
-is escaped for the script context.
+Runs with results save a CSV table, PNG charts for each metric, and an
+interactive HTML dashboard. Embedding runs also create an embedding-speed chart
+and a quality-vs-speed tradeoff chart (plus a memory chart when RAM usage is
+measured). The HTML dashboard embeds its data directly, escapes text safely, and
+loads Tailwind CSS from a CDN (so styling needs an internet connection).
 
-- **MRR@K** averages the reciprocal rank of the first relevant result within K,
-  using zero for misses.
-- **Hit Rate@K** is the share of queries with at least one relevant result in the
-  top K.
-- **Latency** is corpus embedding time only; it excludes model loading, query
-  embedding, indexing, retrieval, and reranking. For OpenRouter it includes the
-  embedding request and network time. Cache hits reuse the recorded timing.
-- **RAM increase (MB)** is the extra process RAM (RSS) sampled after loading the
-  model and embedding documents. It is not a peak measurement and excludes
-  accelerator memory. `0` means no net increase was captured; `-` means unavailable
-  (BM25, API models, or cached embeddings without memory measurements).
-- **Pareto flags** compare one quality metric with document-embedding latency.
-  `visualization.pareto_quality_metric` selects that metric; otherwise the highest
-  MRR cutoff is used, falling back to the highest Hit Rate cutoff. Memory is not
-  part of the comparison, and BM25 is unclassified. Charts and the dashboard use
-  the same calculation.
+- **MRR@K (Mean Reciprocal Rank):** How high the first relevant document appears
+  in the top K results (1.0 if ranked first, 0.5 if second, 0 if missed),
+  averaged across all queries.
+- **Hit Rate@K:** Share of queries with at least one relevant document in the
+  top K results.
+- **Latency:** Document embedding time only. It leaves out model loading, query
+  embedding, indexing, and search. For OpenRouter models, it includes network
+  and API time. Cached runs reuse the originally recorded time.
+- **RAM increase (MB):** Approximate extra process RAM measured after loading
+  the model and embedding documents. It is not true peak memory and does not
+  include GPU memory. `0` means no net increase was seen; `-` means unavailable
+  (BM25, API models, or cached embeddings without memory data).
+- **Pareto stars (`★`):** Highlight the configurations with the best tradeoff
+  between one quality metric and document embedding speed. Set
+  `visualization.pareto_quality_metric` to choose the metric; otherwise the
+  tool picks the highest MRR cutoff, then the highest Hit Rate cutoff. Memory is
+  not part of this check, and BM25 is left unmarked.
 
-Treat results as evidence for the configured experiment, not universal model
-rankings. In particular:
+Keep these limits in mind when comparing models:
 
-- LLM-generated queries and qrels primarily test recovery of the source document;
-  they can miss other relevant documents and do not represent production traffic.
-- MRR and Hit Rate use binary relevance and do not measure recall or graded
-  relevance. Preserve per-query results and assess uncertainty before relying on
-  small differences.
-- Cache identities include ordered dataset IDs/text, preprocessing settings, and
-  backend identity. Result caches also include relevance judgments and retrieval
-  settings. The former ColBERT setting `search.bm25_candidate_limit` is read only
-  to preserve existing result-cache keys. Older or incompatible caches are
-  recomputed without deleting their files. Unpinned upstream model revisions can
-  still change behind the same model ID. Use `--force-recompute` after such
-  changes and compare matching environments.
-- Query generation saves final Parquet files but not raw responses, provider
-  revisions, or generation parameters. Preserve those separately when
-  auditability matters. Incomplete output is identified in
-  `generation_summary.json` and returns a nonzero exit status.
-- The evaluation CLI exits unsuccessfully for configuration validation or
-  embedded startup failures. Individual model failures can still be skipped,
-  including when all models fail. Inspect console errors and result rows to
-  establish completeness.
+- **Synthetic queries have limits:** LLM-generated queries mainly test whether
+  search can find the source document; they can miss other relevant documents
+  and do not match real user searches.
+- **Binary relevance only:** MRR and Hit Rate treat each document as relevant or
+  not relevant; they do not measure graded relevance or total recall.
+- **Caching:** Cache keys include dataset contents, text limits, model backend,
+  and search settings. Incompatible or older cache files are ignored and
+  recomputed without deleting them. Because unpinned Hugging Face models can
+  change under the same model ID, use `--force-recompute` after upstream updates.
+- **Exit behavior:** Invalid configs or Weaviate startup errors stop the run
+  with a nonzero exit code. Individual model failures are skipped (even if every
+  model fails), so always check the console log and result rows.
 
 ## Project structure
 
-| Path | Purpose |
-| --- | --- |
-| `generate_evals.py` | Evaluation pipeline |
-| `generate_queries.py` | LLM query generation |
-| `download_mteb_datasets.py` | MTEB dataset download and sampling |
-| `list_retrieval_datasets.py` | MTEB retrieval-dataset discovery |
-| `_configs/config.yaml` | Default configuration |
-| `_core/utils.py` | Shared data/config validation, caches, metrics, and reporting |
-| `_core/dashboard_template.html` | HTML dashboard template |
-| `_core/utils_prompts.py` | Query-generation prompts |
-| `_data/` | MTEB datasets and user data |
-| `tests/` | Local unit tests and boundary fakes |
-| `Makefile` | Environment, evaluation, data, and quality commands |
-| `NOTES.md` | Implementation constraints and operational notes |
+| Path                            | Purpose                                                      |
+| ------------------------------- | ------------------------------------------------------------ |
+| `generate_evals.py`             | Main evaluation pipeline                                     |
+| `generate_queries.py`           | LLM query generator                                          |
+| `download_mteb_datasets.py`     | MTEB dataset downloader and sampler                          |
+| `list_retrieval_datasets.py`    | Lists available MTEB retrieval datasets                      |
+| `_configs/config.yaml`          | Default configuration                                        |
+| `_core/utils.py`                | Shared validation, caching, metrics, charts, and dashboard   |
+| `_core/dashboard_template.html` | HTML dashboard template                                      |
+| `_core/utils_prompts.py`        | Prompts for query generation                                 |
+| `_data/`                        | MTEB datasets and user data                                  |
+| `tests/`                        | Offline unit tests                                           |
+| `Makefile`                      | Shortcuts for setup, runs, and checks                        |
+| `NOTES.md`                      | Maintainer decisions, workarounds, and model selection notes |
 
 ## Contributing
 
