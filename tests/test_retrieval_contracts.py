@@ -1,62 +1,138 @@
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import pytest
 
 import generate_evals
+from _core.utils import MTEBRetrievalData
 
 
-def capture_rankings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[list[str]]:
-    rankings: list[list[str]] = []
-    compute_metrics = generate_evals.compute_metrics
-
-    def capture(
-        results: list[tuple[list[str], list[str]]], cutoffs: dict[str, list[int]]
-    ) -> dict[str, float]:
-        rankings.extend(retrieved for retrieved, _relevant in results)
-        return compute_metrics(results, cutoffs)
-
-    monkeypatch.setattr(generate_evals, "compute_metrics", capture)
-    return rankings
-
-
-def test_all_lexical_searches_restrict_matching_to_text(
+def test_text_only_search_replaces_cached_scores_from_document_id_matches(
     evaluation_runtime: SimpleNamespace,
-) -> None:
-    runtime = evaluation_runtime
-    runtime.config["search"]["include_bm25_baseline"] = True
-
-    assert generate_evals.main() == 0
-    assert runtime.searched
-    assert all(call.get("query_properties") == ["text"] for call in runtime.searched)
-
-
-def test_updated_retrieval_policy_recomputes_legacy_results_but_reuses_embeddings(
-    evaluation_runtime: SimpleNamespace,
+    read_evaluation_rows: Callable[[], list[dict[str, str]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = evaluation_runtime
-    runtime.config["search"]["include_bm25_baseline"] = True
-    rankings = capture_rankings(monkeypatch)
-    generate_cache_key = generate_evals.generate_eval_cache_key
+    runtime.config["search"].update(
+        include_bm25_baseline=True,
+        alpha=[0.5],
+        metrics={"mrr_k": [1], "hit_rate_k": [1]},
+    )
+    dataset = MTEBRetrievalData(
+        pd.DataFrame({"id": ["oak", "d2"], "text": ["fern", "oak"]}),
+        pd.DataFrame({"id": ["q1", "q2"], "text": ["oak", "fern"]}),
+        pd.DataFrame({"query-id": ["q1", "q2"], "corpus-id": ["d2", "oak"]}),
+    )
+    monkeypatch.setattr(
+        generate_evals, "load_mteb_retrieval_data_from_dir", lambda _path: dataset
+    )
+    indexed_documents: list[dict[str, str]] = []
 
-    def old_retrieval_key(*args: Any, **kwargs: Any) -> str:
+    def index(
+        _collection: object, documents: list[dict[str, str]], *_args: Any
+    ) -> None:
+        indexed_documents[:] = [
+            {"document_id": document["id"], "text": document["text"]}
+            for document in documents
+        ]
+
+    def search(
+        *,
+        query: str,
+        limit: int,
+        query_properties: list[str] | None = None,
+        **_kwargs: Any,
+    ) -> SimpleNamespace:
+        fields = query_properties or ["document_id", "text"]
+        matches = [
+            SimpleNamespace(properties=document)
+            for document in indexed_documents
+            if any(document[field] == query for field in fields)
+        ]
+        return SimpleNamespace(objects=matches[:limit])
+
+    cache_key = generate_evals.generate_eval_cache_key
+
+    def old_cache_key(*args: Any, **kwargs: Any) -> str:
         identity = dict(kwargs["cache_identity"])
         identity.pop("query_properties", None)
-        kwargs["cache_identity"] = identity
-        return generate_cache_key(*args, **kwargs)
+        return cache_key(*args, **{**kwargs, "cache_identity": identity})
 
-    with monkeypatch.context() as patch:
-        patch.setattr(generate_evals, "generate_eval_cache_key", old_retrieval_key)
+    monkeypatch.setattr(generate_evals, "index_weaviate_documents", index)
+    monkeypatch.setattr(runtime.collection.query, "hybrid", search)
+    with monkeypatch.context() as old:
+        old.setattr(
+            runtime.collection.query,
+            "hybrid",
+            lambda query_properties=None, **kwargs: search(**kwargs),
+        )
+        old.setattr(generate_evals, "generate_eval_cache_key", old_cache_key)
         assert generate_evals.main() == 0
-    first_encoded = len(runtime.encoded)
-    first_ranked = len(rankings)
-    old_results = set(Path(runtime.config["evals"]["cache_dir"]).glob("*.json"))
+
+    assert [
+        (row["model_short"], row["mrr@1"], row["hit_rate@1"])
+        for row in read_evaluation_rows()
+    ] == [("Baseline_BM25", "0.5", "0.5"), ("mini", "0.5", "0.5")]
+    cache_dir = Path(runtime.config["evals"]["cache_dir"])
+    old_results = {path: path.read_bytes() for path in cache_dir.glob("*.json")}
+    encoded = runtime.encoded.copy()
 
     assert generate_evals.main() == 0
-    assert len(runtime.encoded) == first_encoded
-    assert len(rankings) > first_ranked
-    assert old_results <= set(Path(runtime.config["evals"]["cache_dir"]).glob("*.json"))
+
+    assert [
+        (row["model_short"], row["mrr@1"], row["hit_rate@1"])
+        for row in read_evaluation_rows()
+    ] == [("Baseline_BM25", "1.0", "1.0"), ("mini", "1.0", "1.0")]
+    assert runtime.encoded == encoded
+    assert {path: path.read_bytes() for path in old_results} == old_results
+
+
+def test_evaluation_scores_each_query_with_its_own_embedding(
+    evaluation_runtime: SimpleNamespace,
+    read_evaluation_rows: Callable[[], list[dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = evaluation_runtime
+    runtime.config["search"]["alpha"] = [1.0]
+    indexed_vectors: dict[tuple[float, ...], str] = {}
+
+    def encode(texts: list[str], **_kwargs: Any) -> np.ndarray:
+        vectors = {
+            "first": [1.0, 0.0],
+            "second": [0.0, 1.0],
+            "one": [1.0, 0.0],
+            "two": [0.0, 1.0],
+        }
+        return np.array([vectors[text] for text in texts])
+
+    def index(
+        _collection: object,
+        documents: list[dict[str, str]],
+        embeddings: np.ndarray,
+    ) -> None:
+        indexed_vectors.update(
+            (tuple(vector), document["id"])
+            for document, vector in zip(documents, embeddings, strict=True)
+        )
+
+    def search(*, vector: list[float], **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            objects=[
+                SimpleNamespace(
+                    properties={"document_id": indexed_vectors[tuple(vector)]}
+                )
+            ]
+        )
+
+    monkeypatch.setattr(runtime.model, "encode", encode)
+    monkeypatch.setattr(generate_evals, "index_weaviate_documents", index)
+    monkeypatch.setattr(runtime.collection.query, "hybrid", search)
+
+    assert generate_evals.main() == 0
+
+    [row] = read_evaluation_rows()
+    assert row["mrr@1"] == "1.0"

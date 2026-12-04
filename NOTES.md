@@ -35,6 +35,9 @@
   failures are reported while cleanup continues. Embedded startup failure does
   not trigger a connection to another server. `index_weaviate_documents` checks
   document/vector counts, batch errors, and the final indexed object count.
+- Offline evaluation and query-generation tests supply deterministic tokens at
+  the `tiktoken` boundary so a cold vocabulary cache cannot trigger a download.
+  Truncation runs in these tests. Vocabulary compatibility is a runtime check.
 
 ## Dependency security — v0.4.1
 

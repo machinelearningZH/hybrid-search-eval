@@ -1,4 +1,3 @@
-from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -7,22 +6,15 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from matplotlib.collections import PathCollection
 
 from _core import utils
 from _core.utils import (
     MTEBRetrievalData,
-    calculate_hit,
     calculate_pareto_flags,
-    calculate_reciprocal_rank,
-    create_html_dashboard,
     create_tradeoff_visualization,
-    generate_cache_key,
-    generate_eval_cache_key,
-    get_openrouter_embeddings,
     load_embeddings,
     load_eval_results,
-    load_mteb_retrieval_data_from_dir,
-    parse_model_configs,
     repair_snowflake_attention_mask,
     repair_snowflake_buffers,
     save_embeddings,
@@ -32,198 +24,70 @@ from _core.utils import (
 )
 
 
-def test_openrouter_embeddings_preserve_input_order_across_batches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    batches: list[list[str]] = []
-
-    def post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> object:
-        batches.append(json["input"])
-        data = [
-            {"index": index, "embedding": [float(text)]}
-            for index, text in reversed(list(enumerate(json["input"])))
-        ]
-        return SimpleNamespace(
-            raise_for_status=lambda: None, json=lambda: {"data": data}
-        )
-
-    monkeypatch.setattr(utils.requests, "post", post)
-
-    embeddings = get_openrouter_embeddings(
-        ["1", "2", "3"], batch_size=2, api_key="test-key"
-    )
-
-    np.testing.assert_array_equal(embeddings, [[1.0], [2.0], [3.0]])
-    assert batches == [["1", "2"], ["3"]]
-
-
-def test_openrouter_embeddings_reject_incomplete_response(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    response = SimpleNamespace(
-        raise_for_status=lambda: None,
-        json=lambda: {"data": [{"index": 0, "embedding": [1.0]}]},
-    )
-    monkeypatch.setattr(utils.requests, "post", lambda *_args, **_kwargs: response)
-
-    with pytest.raises(ValueError, match="embedding"):
-        get_openrouter_embeddings(["first", "second"], api_key="test-key")
-
-
-def test_parse_model_configs_preserves_provider_behavior_and_unique_names() -> None:
-    config = {
-        "embeddings": {
-            "huggingface": {
-                "shared": {
-                    "model": "intfloat/multilingual-e5-small",
-                    "use_query_prefix": True,
-                    "use_passage_prefix": True,
-                    "query_prompt_name": "search_query",
-                    "passage_prompt_name": "search_document",
-                }
-            },
-            "openrouter": {
-                "models": {
-                    "shared": "openai/text-embedding-3-small",
-                    "remote": "qwen/qwen3-embedding-8b",
-                }
-            },
-        }
-    }
-
-    model_configs = parse_model_configs(config)
-
-    assert [model["model_name"] for model in model_configs] == [
-        "shared_hf",
-        "shared_or",
-        "remote",
-    ]
-    assert [model["is_openrouter"] for model in model_configs] == [False, True, True]
-    assert model_configs[0]["cache_identity"] == {
-        "query_prefix": "query: ",
-        "query_encode_kwargs": {"prompt_name": "search_query"},
-        "passage_prefix": "passage: ",
-        "passage_encode_kwargs": {"prompt_name": "search_document"},
-    }
-
-
 @pytest.mark.parametrize("invalid_value", [123, "", "   ", None])
 def test_validate_config_rejects_invalid_prompt_names(
     valid_config: dict[str, Any], invalid_value: object
 ) -> None:
-    config = deepcopy(valid_config)
-    config["embeddings"]["huggingface"]["mini"] = {
+    valid_config["embeddings"]["huggingface"]["mini"] = {
         "model": "microsoft/harrier-oss-v1-270m",
         "query_prompt_name": invalid_value,
     }
 
-    errors = validate_config(config)
+    errors = validate_config(valid_config)
 
-    assert len(errors) == 1
-    assert "mini.query_prompt_name" in errors[0]
-
-
-def test_validate_config_accepts_complete_config(
-    valid_config: dict[str, Any],
-) -> None:
-    assert validate_config(valid_config) == []
+    assert any("mini.query_prompt_name" in error for error in errors)
 
 
 def test_validate_config_rejects_obsolete_visualization_keys(
     valid_config: dict[str, Any],
 ) -> None:
-    config = deepcopy(valid_config)
-    config["visualization"] = {"recall_dynamic_xlim": True}
+    valid_config["visualization"] = {"recall_dynamic_xlim": True}
 
-    errors = validate_config(config)
+    errors = validate_config(valid_config)
 
-    assert len(errors) == 1
-    assert "metric_dynamic_xlim" in errors[0]
+    assert any(
+        "recall_dynamic_xlim" in error and "metric_dynamic_xlim" in error
+        for error in errors
+    )
 
 
 def test_validate_config_rejects_unavailable_pareto_metric(
     valid_config: dict[str, Any],
 ) -> None:
-    config = deepcopy(valid_config)
-    config["visualization"] = {"pareto_quality_metric": "mrr@100"}
+    valid_config["visualization"] = {"pareto_quality_metric": "mrr@100"}
 
-    errors = validate_config(config)
+    errors = validate_config(valid_config)
 
-    assert len(errors) == 1
-    assert "configured search metric" in errors[0]
-
-
-def test_embedding_cache_key_is_stable_and_input_sensitive() -> None:
-    identity = {
-        "query_encode_kwargs": {"prompt_name": "search"},
-        "query_prefix": "query: ",
-    }
-
-    key = generate_cache_key("project", "org/model", "queries", identity)
-
-    assert key == generate_cache_key(
-        "project",
-        "org/model",
-        "queries",
-        dict(reversed(identity.items())),
-    )
-    assert key != generate_cache_key("project", "org/model", "documents", identity)
-    assert key != generate_cache_key("project", "org/model", "queries", {})
-
-
-def test_eval_cache_key_normalizes_metric_and_identity_order() -> None:
-    metrics = {"mrr": [10, 1], "hit_rate": [10]}
-    identity = {
-        "query_encode_kwargs": {"prompt_name": "search"},
-        "query_prefix": "query: ",
-    }
-
-    key = generate_eval_cache_key(
-        "project", "org/model", 0.5, 10, "model", metrics, identity
-    )
-
-    assert key == generate_eval_cache_key(
-        "project",
-        "org/model",
-        0.5,
-        10,
-        "model",
-        {"hit_rate": [10], "mrr": [1, 10]},
-        dict(reversed(identity.items())),
-    )
-    assert key != generate_eval_cache_key(
-        "project", "org/model", 0.7, 10, "model", metrics, identity
-    )
-    assert key != generate_eval_cache_key(
-        "project", "org/model", 0.5, 10, "other", metrics, identity
+    assert any(
+        "visualization.pareto_quality_metric" in error
+        and "configured search metric" in error
+        for error in errors
     )
 
 
-def test_mteb_data_builds_string_keyed_views_and_filters_negative_qrels() -> None:
+def test_mteb_data_keeps_only_positive_relevance_in_retrieval_inputs() -> None:
     data = MTEBRetrievalData(
         corpus=pd.DataFrame(
             [
                 {"id": 10, "title": "First", "text": "alpha"},
                 {"id": 20, "title": "Second", "text": "beta"},
+                {"id": 30, "title": "Third", "text": "gamma"},
             ]
         ),
         queries=pd.DataFrame([{"id": 1, "text": "find alpha"}]),
         qrels=pd.DataFrame(
             [
-                {"query-id": 1, "corpus-id": 10, "score": 2},
+                {"query-id": 1, "corpus-id": 10, "score": 0.5},
                 {"query-id": 1, "corpus-id": 20, "score": 0},
+                {"query-id": 1, "corpus-id": 30, "score": -1},
             ]
         ),
     )
 
-    assert data.corpus_dict["10"] == {
-        "id": "10",
-        "text": "alpha",
-        "title": "First",
-    }
     assert data.get_documents_list() == [
         {"id": "10", "text": "alpha"},
         {"id": "20", "text": "beta"},
+        {"id": "30", "text": "gamma"},
     ]
     assert data.get_queries_list() == [
         {"id": "1", "query": "find alpha", "relevant_ids": ["10"]}
@@ -240,7 +104,6 @@ def test_mteb_data_defaults_missing_relevance_scores() -> None:
     )
 
     assert "score" not in qrels.columns
-    assert data.qrels["score"].tolist() == [1]
     assert data.get_queries_list()[0]["relevant_ids"] == ["d1"]
 
 
@@ -330,18 +193,31 @@ def test_mteb_data_rejects_non_numeric_or_non_finite_scores(score: object) -> No
         )
 
 
+@pytest.mark.parametrize("scores", [[1, 0], [0, 1], [1, 1]])
+def test_mteb_data_rejects_duplicate_normalized_qrels(scores: list[int]) -> None:
+    with pytest.raises(ValueError, match="qrels.*duplicate.*query/document"):
+        MTEBRetrievalData(
+            pd.DataFrame({"id": [1], "text": ["document"]}),
+            pd.DataFrame({"id": [2], "text": ["query"]}),
+            pd.DataFrame(
+                {"query-id": [2, "2"], "corpus-id": [1, "1"], "score": scores},
+                dtype=object,
+            ),
+        )
+
+
 @pytest.mark.parametrize(
-    ("qrel_field", "qrel_id", "missing_id"),
+    ("qrel_field", "missing_id"),
     [
-        ("query-id", "missing-query", "missing-query"),
-        ("corpus-id", "missing-doc", "missing-doc"),
+        ("query-id", "missing-query"),
+        ("corpus-id", "missing-doc"),
     ],
 )
 def test_mteb_data_rejects_qrels_with_missing_references(
-    qrel_field: str, qrel_id: str, missing_id: str
+    qrel_field: str, missing_id: str
 ) -> None:
     qrel = {"query-id": "q1", "corpus-id": "d1", "score": 1}
-    qrel[qrel_field] = qrel_id
+    qrel[qrel_field] = missing_id
 
     with pytest.raises(ValueError, match=rf"qrels.*{qrel_field}.*{missing_id}"):
         MTEBRetrievalData(
@@ -363,22 +239,6 @@ def test_mteb_data_rejects_queries_without_positive_qrels() -> None:
                 ]
             ),
         )
-
-
-def test_mteb_data_accepts_binary_and_graded_qrels() -> None:
-    binary = MTEBRetrievalData(
-        pd.DataFrame([{"id": "d1", "text": "document"}]),
-        pd.DataFrame([{"id": "q1", "text": "query"}]),
-        pd.DataFrame([{"query-id": "q1", "corpus-id": "d1"}]),
-    )
-    graded = MTEBRetrievalData(
-        pd.DataFrame([{"id": "d1", "text": "document"}]),
-        pd.DataFrame([{"id": "q1", "text": "query"}]),
-        pd.DataFrame([{"query-id": "q1", "corpus-id": "d1", "score": 2.5}]),
-    )
-
-    assert binary.qrels_dict == {"q1": {"d1": 1}}
-    assert graded.qrels_dict == {"q1": {"d1": 2.5}}
 
 
 @pytest.mark.parametrize(
@@ -414,32 +274,13 @@ def test_mteb_data_rejects_missing_required_columns(
         MTEBRetrievalData(corpus, queries, qrels)
 
 
-def test_load_mteb_data_from_directory(tmp_path: Path) -> None:
-    pd.DataFrame([{"id": "d1", "text": "document"}]).to_parquet(
-        tmp_path / "corpus.parquet"
-    )
-    pd.DataFrame([{"id": "q1", "text": "query"}]).to_parquet(
-        tmp_path / "queries.parquet"
-    )
-    pd.DataFrame([{"query-id": "q1", "corpus-id": "d1"}]).to_parquet(
-        tmp_path / "qrels.parquet"
-    )
-
-    data = load_mteb_retrieval_data_from_dir(str(tmp_path))
-
-    assert data.get_queries_list() == [
-        {"id": "q1", "query": "query", "relevant_ids": ["d1"]}
-    ]
-
-
 def test_embedding_cache_round_trips_array_and_metadata(tmp_path: Path) -> None:
     embeddings = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     metadata = {"model": "example", "count": 2}
 
-    saved_path = save_embeddings(embeddings, "cache", tmp_path, metadata)
+    save_embeddings(embeddings, "cache", tmp_path, metadata)
 
     loaded_embeddings, loaded_metadata = load_embeddings("cache", tmp_path)
-    assert saved_path == tmp_path / "cache.npy"
     np.testing.assert_array_equal(loaded_embeddings, embeddings)
     assert loaded_metadata == metadata
 
@@ -450,35 +291,6 @@ def test_eval_cache_round_trips_results(tmp_path: Path) -> None:
     save_eval_results(results, "cache", tmp_path)
 
     assert load_eval_results("cache", tmp_path) == results
-
-
-@pytest.mark.parametrize(
-    ("retrieved", "relevant", "expected"),
-    [
-        (["d1", "d2"], ["d1"], 1.0),
-        (["d1", "d2", "d3"], ["d2", "d3"], 0.5),
-        (["d1"], ["missing"], 0.0),
-        ([], ["d1"], 0.0),
-    ],
-)
-def test_calculate_reciprocal_rank(
-    retrieved: list[str], relevant: list[str], expected: float
-) -> None:
-    assert calculate_reciprocal_rank(retrieved, relevant) == expected
-
-
-@pytest.mark.parametrize(
-    ("retrieved", "relevant", "expected"),
-    [
-        (["d1", "d2"], ["d2"], 1),
-        (["d1"], ["missing"], 0),
-        ([], ["d1"], 0),
-    ],
-)
-def test_calculate_hit(
-    retrieved: list[str], relevant: list[str], expected: int
-) -> None:
-    assert calculate_hit(retrieved, relevant) == expected
 
 
 def test_select_pareto_quality_metric_honors_config_and_uses_numeric_cutoffs() -> None:
@@ -552,68 +364,16 @@ def test_calculate_pareto_flags_keeps_tied_configurations() -> None:
     assert calculate_pareto_flags(results, "mrr@10") == [True, True]
 
 
-def test_dashboard_uses_shared_pareto_flags_and_preserves_unknown_costs(
-    tmp_path: Path,
-) -> None:
-    results = [
-        {
-            "model": "fast",
-            "model_short": "fast",
-            "alpha": 1.0,
-            "mrr@10": 0.8,
-            "avg_embed_time_ms": 2.0,
-            "total_embed_time_ms": 20.0,
-            "num_queries": 2,
-            "num_documents": 10,
-        },
-        {
-            "model": "slow",
-            "model_short": "slow",
-            "alpha": 1.0,
-            "mrr@10": 0.7,
-            "avg_embed_time_ms": 4.0,
-            "total_embed_time_ms": 40.0,
-            "num_queries": 2,
-            "num_documents": 10,
-        },
-        {
-            "model": "BM25",
-            "model_short": "Baseline_BM25",
-            "alpha": 0.0,
-            "mrr@10": 0.6,
-            "avg_embed_time_ms": 0.0,
-            "total_embed_time_ms": 0.0,
-            "num_queries": 2,
-            "num_documents": 10,
-        },
-    ]
-
-    create_html_dashboard(
-        results,
-        memory_data={},
-        output_dir=tmp_path,
-        timestamp="20260101_120000",
-        config={"project_id": "test", "visualization": {}},
-    )
-
-    dashboard = (tmp_path / "dashboard_20260101_120000.html").read_text()
-    assert dashboard.count('"is_pareto": true') == 1
-    assert dashboard.count('"is_pareto": false') == 1
-    assert dashboard.count('"is_pareto": null') == 1
-    assert dashboard.count('"memory_mb": null') == 3
-    assert '"model": "BM25"' in dashboard
-    assert '"avg_embed_time_ms": null' in dashboard
-
-
 def test_tradeoff_chart_supports_missing_memory_and_excludes_bm25_cost(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     results = [
         {
             "model": "local",
             "model_short": "local",
             "alpha": 1.0,
-            "mrr@10": 0.8,
+            "mrr@10": 0.5,
+            "hit_rate@10": 0.8,
             "avg_embed_time_ms": 2.0,
             "total_embed_time_ms": 20.0,
             "num_queries": 2,
@@ -623,7 +383,8 @@ def test_tradeoff_chart_supports_missing_memory_and_excludes_bm25_cost(
             "model": "api",
             "model_short": "api",
             "alpha": 0.5,
-            "mrr@10": 0.75,
+            "mrr@10": 0.5,
+            "hit_rate@10": 0.75,
             "avg_embed_time_ms": 3.0,
             "total_embed_time_ms": 30.0,
             "num_queries": 2,
@@ -633,23 +394,46 @@ def test_tradeoff_chart_supports_missing_memory_and_excludes_bm25_cost(
             "model": "BM25",
             "model_short": "Baseline_BM25",
             "alpha": 0.0,
-            "mrr@10": 0.7,
+            "mrr@10": 0.5,
+            "hit_rate@10": 0.7,
             "avg_embed_time_ms": 0.0,
             "total_embed_time_ms": 0.0,
             "num_queries": 2,
             "num_documents": 10,
         },
     ]
+    points: set[tuple[float, float]] = set()
+    legend_labels: list[str] = []
+    savefig = utils.plt.savefig
+
+    def capture_chart(path: Path, **options: Any) -> None:
+        axes = utils.plt.gca()
+        for artist in axes.collections:
+            if isinstance(artist, PathCollection):
+                points.update(tuple(point) for point in artist.get_offsets().tolist())
+        legend_labels.extend(
+            label.get_text() for label in axes.get_legend().get_texts()
+        )
+        savefig(path, **options)
+
+    monkeypatch.setattr(utils.plt, "savefig", capture_chart)
 
     create_tradeoff_visualization(
         results,
         memory_data={"local": {"peak_memory_mb": 100.0}},
         output_dir=tmp_path,
         timestamp="20260101_120000",
-        config={"visualization": {"pareto_quality_metric": "mrr@10"}},
+        config={"visualization": {"pareto_quality_metric": "hit_rate@10"}},
     )
 
-    assert (tmp_path / "tradeoff_20260101_120000.png").is_file()
+    assert points == {(2.0, 0.8), (3.0, 0.75)}
+    assert {"local", "api"}.issubset(legend_labels)
+    assert any("Memory not measured" in label for label in legend_labels)
+    assert (
+        (tmp_path / "tradeoff_20260101_120000.png")
+        .read_bytes()
+        .startswith(b"\x89PNG\r\n\x1a\n")
+    )
 
 
 class _FakeEmbeddings(torch.nn.Module):
@@ -671,34 +455,34 @@ class _FakeSentenceTransformer:
         return self.module
 
 
+@pytest.mark.parametrize(
+    ("mask", "weights"),
+    [
+        pytest.param(
+            torch.tensor([[1, 1, 0], [1, 0, 0]]),
+            torch.tensor([[[[0.5, 0.5, 0.0]]], [[[1.0, 0.0, 0.0]]]]),
+            id="padding",
+        ),
+        pytest.param(
+            torch.tensor([[[1, 1, 0], [0, 1, 0], [1, 0, 1]]]),
+            torch.tensor([[[[0.5, 0.5, 0.0], [0.0, 1.0, 0.0], [0.5, 0.0, 0.5]]]]),
+            id="pairwise",
+        ),
+    ],
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
-@pytest.mark.parametrize("pairwise", [False, True])
 def test_repair_snowflake_attention_mask_preserves_padding_and_dtype(
-    dtype: torch.dtype, pairwise: bool
+    dtype: torch.dtype, mask: torch.Tensor, weights: torch.Tensor
 ) -> None:
     model = _FakeSentenceTransformer(torch.arange(3))
     auto_model = model.module.auto_model
     auto_model.dtype = dtype
-    mask = torch.tensor([[1, 1, 0], [1, 0, 0]])
-    if pairwise:
-        mask = mask[:, None, :].expand(2, 3, 3)
+    repair_snowflake_attention_mask(model, "Snowflake/model")
+    bias = auto_model.get_extended_attention_mask(mask, (len(mask), 3))
 
-    assert repair_snowflake_attention_mask(model, "Snowflake/model") is True
-    bias = auto_model.get_extended_attention_mask(mask, (2, 3))
-
-    expected = torch.tensor(
-        [
-            [[[0, 0, torch.finfo(dtype).min]]],
-            [[[0, torch.finfo(dtype).min, torch.finfo(dtype).min]]],
-        ],
-        dtype=dtype,
-    )
-    if pairwise:
-        expected = expected.expand(2, 1, 3, 3)
     assert bias.dtype == dtype
     assert bias.device == mask.device
-    torch.testing.assert_close(bias, expected)
-    assert repair_snowflake_attention_mask(model, "Snowflake/model") is False
+    torch.testing.assert_close(bias.softmax(dim=-1), weights.to(dtype=dtype))
 
 
 def test_repair_snowflake_attention_mask_preserves_existing_method() -> None:

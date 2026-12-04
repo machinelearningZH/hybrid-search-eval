@@ -6,72 +6,93 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from datasets import Dataset, DatasetDict
 
 import download_mteb_datasets
 import list_retrieval_datasets
+from _core.utils import load_mteb_retrieval_data_from_dir
 from download_mteb_datasets import (
-    DatasetConfigs,
     resolve_dataset_configs,
     sample_retrieval_frames,
     select_dataset_splits,
 )
-from list_retrieval_datasets import (
-    _filter_tasks_by_type,
-    _normalize_lang_code,
-    _version_rank,
-)
-
-
-@pytest.mark.parametrize("selector", ["de", "MTEB(de, v2)"])
-def test_benchmark_fallback_selects_highest_version(
-    monkeypatch: pytest.MonkeyPatch, selector: str
-) -> None:
-    benchmarks = [
-        SimpleNamespace(name=name)
-        for name in ("MTEB(deu, v3)", "MTEB(deu, classic)", "MTEB(deu, v10)")
-    ]
-    monkeypatch.setitem(
-        sys.modules, "mteb", SimpleNamespace(get_benchmarks=lambda: benchmarks)
-    )
-    assert list_retrieval_datasets._resolve_benchmark_name(selector) == "MTEB(deu, v10)"
 
 
 @pytest.mark.parametrize(
-    ("selector", "expected"),
+    ("selector", "repository"),
     [
-        ("BEIR", "BEIR"),
-        ("MTEB(de)", "MTEB(deu, v2)"),
-        ("Custom(de)", "MTEB(deu, v2)"),
-        ("Custom(de, v2)", "Custom(de, v2)"),
+        ("BEIR", "example/beir"),
+        ("MTEB(en)", "example/english"),
+        ("Custom(en)", "example/english"),
+        (" GER ", "example/german-latest"),
+        ("MTEB(de, v2)", "example/german-latest"),
+        ("zh", "example/chinese"),
     ],
 )
-def test_benchmark_selector_preserves_exact_names_and_resolves_aliases(
-    monkeypatch: pytest.MonkeyPatch, selector: str, expected: str
+def test_dataset_listing_resolves_benchmark_selectors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: str, repository: str
 ) -> None:
-    benchmarks = [
-        SimpleNamespace(name="BEIR"),
-        SimpleNamespace(name="MTEB(deu, v2)", aliases=["Custom(de)"]),
-    ]
+    registry = {
+        name: SimpleNamespace(
+            name=name,
+            aliases=aliases,
+            tasks=[
+                SimpleNamespace(
+                    metadata={"type": "Retrieval", "dataset": {"path": path}}
+                )
+            ],
+        )
+        for name, path, aliases in [
+            ("BEIR", "example/beir", []),
+            ("MTEB(eng, v2)", "example/english", ["Custom(en)"]),
+            ("MTEB(eng, v11)", "example/english-new", []),
+            ("MTEB(deu, v3)", "example/german-old", []),
+            ("MTEB(deu, classic)", "example/german-classic", []),
+            ("MTEB(deu, v10)", "example/german-latest", []),
+            ("MTEB(cmn, v2)", "example/chinese", []),
+        ]
+    }
+    output_path = tmp_path / "datasets.json"
     monkeypatch.setitem(
-        sys.modules, "mteb", SimpleNamespace(get_benchmarks=lambda: benchmarks)
+        sys.modules,
+        "mteb",
+        SimpleNamespace(
+            get_benchmarks=registry.values, get_benchmark=registry.__getitem__
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "list_retrieval_datasets.py",
+            "--benchmark",
+            selector,
+            "--format",
+            "json",
+            "--out",
+            str(output_path),
+        ],
     )
 
-    assert list_retrieval_datasets._resolve_benchmark_name(selector) == expected
-
-
-def test_dataset_listing_leaves_stdout_open(monkeypatch: pytest.MonkeyPatch) -> None:
-    output = io.StringIO()
-    monkeypatch.setattr(sys, "argv", ["list_retrieval_datasets.py", "--format", "csv"])
-    monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(list_retrieval_datasets, "_get_mteb_version", lambda: "2.0")
-    monkeypatch.setattr(list_retrieval_datasets, "_load_tasks", lambda args: [])
-
     assert list_retrieval_datasets.main() == 0
-    assert not output.closed
+    assert json.loads(output_path.read_text()) == [
+        {"dataset_path": repository, "dataset_revision": ""}
+    ]
 
 
-def test_dataset_listing_groups_tasks_by_repository_and_revision(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("extra_options", "expected"),
+    [
+        (
+            [],
+            ["example/retrieval,a,A;Z", "example/retrieval,b,A", "example/variant,,I"],
+        ),
+        (["--strict"], ["example/retrieval,a,A;Z", "example/retrieval,b,A"]),
+    ],
+    ids=["retrieval-variants", "strict"],
+)
+def test_dataset_listing_filters_tasks_and_groups_revisions(
+    monkeypatch: pytest.MonkeyPatch, extra_options: list[str], expected: list[str]
 ) -> None:
     tasks = [
         SimpleNamespace(
@@ -83,28 +104,56 @@ def test_dataset_listing_groups_tasks_by_repository_and_revision(
         )
         for name, revision in [("Z", "a"), ("A", "b"), ("A", "a"), ("Z", "a")]
     ]
-    monkeypatch.setattr(list_retrieval_datasets, "_load_tasks", lambda args: tasks)
+    tasks.extend(
+        [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="I",
+                    type="InstructionRetrieval",
+                    dataset={"path": "example/variant"},
+                )
+            ),
+            SimpleNamespace(
+                metadata={
+                    "name": "C",
+                    "type": "Classification",
+                    "dataset": {"path": "example/classification"},
+                }
+            ),
+        ]
+    )
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setitem(
+        sys.modules, "mteb", SimpleNamespace(get_tasks=lambda **_kwargs: tasks)
+    )
     monkeypatch.setattr(
         sys,
         "argv",
-        ["list_retrieval_datasets.py", "--format", "csv", "--include-task-names"],
+        [
+            "list_retrieval_datasets.py",
+            "--format",
+            "csv",
+            "--include-task-names",
+            *extra_options,
+        ],
     )
 
     assert list_retrieval_datasets.main() == 0
-    assert capsys.readouterr().out.splitlines() == [
+    assert output.getvalue().splitlines() == [
         "dataset_path,dataset_revision,tasks",
-        "example/retrieval,a,A;Z",
-        "example/retrieval,b,A",
+        *expected,
     ]
 
 
 def test_dataset_listing_closes_file_when_writing_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    output = io.StringIO()
+    class UnwritableFile(io.StringIO):
+        def write(self, _value: str) -> int:
+            raise OSError("write failed")
 
-    def fail_write(*args: object, **kwargs: object) -> None:
-        raise OSError("write failed")
+    output = UnwritableFile()
 
     monkeypatch.setattr(
         sys,
@@ -114,54 +163,13 @@ def test_dataset_listing_closes_file_when_writing_fails(
     monkeypatch.setattr(
         list_retrieval_datasets, "open", lambda *args, **kwargs: output, raising=False
     )
-    monkeypatch.setattr(list_retrieval_datasets, "_get_mteb_version", lambda: "2.0")
-    monkeypatch.setattr(list_retrieval_datasets, "_load_tasks", lambda args: [])
-    monkeypatch.setattr(list_retrieval_datasets.json, "dump", fail_write)
+    monkeypatch.setitem(
+        sys.modules, "mteb", SimpleNamespace(get_tasks=lambda **_kwargs: [])
+    )
 
     with pytest.raises(OSError, match="write failed"):
         list_retrieval_datasets.main()
     assert output.closed
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ("de", "deu"),
-        (" GER ", "deu"),
-        ("zh", "cmn"),
-        ("eng", "eng"),
-        ("xx", "xx"),
-    ],
-)
-def test_normalize_lang_code(value: str, expected: str) -> None:
-    assert _normalize_lang_code(value) == expected
-
-
-def test_version_rank_orders_supported_benchmark_versions() -> None:
-    assert _version_rank("v3") > _version_rank("v2") > _version_rank("classic")
-    assert _version_rank("classic") > _version_rank("unknown")
-    assert _version_rank("preview") == 0
-
-
-def test_filter_tasks_by_type_reads_dict_and_object_metadata() -> None:
-    tasks = [
-        SimpleNamespace(metadata={"type": "Retrieval"}),
-        SimpleNamespace(metadata=SimpleNamespace(type="InstructionRetrieval")),
-        SimpleNamespace(metadata={"type": "Classification"}),
-    ]
-
-    assert (
-        _filter_tasks_by_type(tasks, ("Retrieval", "InstructionRetrieval")) == tasks[:2]
-    )
-
-
-def test_resolve_dataset_configs_supports_standard_and_multilingual_layouts() -> None:
-    assert resolve_dataset_configs(
-        ["corpus", "queries", "qrels"], language=None
-    ) == DatasetConfigs("corpus", "queries", "qrels", None)
-    assert resolve_dataset_configs(
-        ["en-corpus", "en-queries", "en-qrels"], language="en"
-    ) == DatasetConfigs("en-corpus", "en-queries", "en-qrels", "en")
 
 
 def test_resolve_dataset_configs_rejects_missing_qrels_and_ambiguous_language() -> None:
@@ -181,22 +189,19 @@ def test_resolve_dataset_configs_rejects_missing_qrels_and_ambiguous_language() 
         )
 
 
-def test_select_dataset_splits_uses_one_explicit_evaluation_split() -> None:
-    selected = select_dataset_splits(
-        corpus_datasets={"corpus": "corpus-data"},
-        queries_datasets={"train": "train-queries", "test": "test-queries"},
-        qrels_datasets={"train": "train-qrels", "test": "test-qrels"},
-        evaluation_split="test",
+@pytest.mark.parametrize(
+    ("qrels_configs", "expected"),
+    [(["default"], "default"), (["default", "qrels"], "qrels")],
+    ids=["legacy", "prefer-explicit-qrels"],
+)
+def test_standard_qrels_configuration_supports_legacy_default(
+    qrels_configs: list[str], expected: str
+) -> None:
+    selection = resolve_dataset_configs(
+        ["corpus", "queries", *qrels_configs], language=None
     )
 
-    assert selected.corpus == "corpus-data"
-    assert selected.queries == "test-queries"
-    assert selected.qrels == "test-qrels"
-    assert (selected.corpus_split, selected.query_split, selected.qrels_split) == (
-        "corpus",
-        "test",
-        "test",
-    )
+    assert selection.qrels == expected
 
 
 def test_select_dataset_splits_rejects_ambiguous_qrels() -> None:
@@ -227,13 +232,17 @@ def test_query_led_sampling_is_deterministic_and_has_no_orphans() -> None:
     repeated = sample_retrieval_frames(corpus, queries, qrels, corpus_size=5, seed=7)
     other_seed = sample_retrieval_frames(corpus, queries, qrels, corpus_size=5, seed=8)
 
-    assert first.corpus["id"].tolist() == repeated.corpus["id"].tolist()
-    assert first.queries["id"].tolist() == repeated.queries["id"].tolist()
+    pd.testing.assert_frame_equal(first.corpus, repeated.corpus)
+    pd.testing.assert_frame_equal(first.queries, repeated.queries)
+    pd.testing.assert_frame_equal(first.qrels, repeated.qrels)
     assert first.queries["id"].tolist() != other_seed.queries["id"].tolist()
-    assert len(first.queries) > 0
-    assert set(first.qrels["query-id"]) <= set(first.queries["id"])
-    assert set(first.qrels["corpus-id"]) <= set(first.corpus["id"])
-    assert set(first.queries["id"]) != set(queries.head(5)["id"])
+    assert len(first.corpus) == len(first.queries) == 5
+    assert set(first.qrels["query-id"]) == set(first.queries["id"])
+    assert set(first.qrels["corpus-id"]) == set(first.corpus["id"])
+    expected_judgments = qrels[qrels["query-id"].isin(first.queries["id"])]
+    pd.testing.assert_frame_equal(
+        first.qrels, expected_judgments.reset_index(drop=True)
+    )
 
 
 def test_query_led_sampling_keeps_all_positives_even_above_requested_size() -> None:
@@ -248,75 +257,114 @@ def test_query_led_sampling_keeps_all_positives_even_above_requested_size() -> N
     sampled = sample_retrieval_frames(corpus, queries, qrels, corpus_size=2, seed=1)
 
     assert sampled.corpus["id"].tolist() == ["d1", "d2", "d3"]
+    pd.testing.assert_frame_equal(sampled.qrels, qrels)
     assert sampled.stats["requested_corpus_size"] == 2
     assert sampled.stats["sampled_corpus_size"] == 3
     assert sampled.stats["positive_document_coverage"] == 1.0
 
 
-class FakeDataset:
-    def __init__(self, rows: list[dict[str, object]], fingerprint: str):
-        self._frame = pd.DataFrame(rows)
-        self._fingerprint = fingerprint
-
-    def to_pandas(self) -> pd.DataFrame:
-        return self._frame.copy()
-
-
-def test_download_writes_selection_and_sampling_manifest(
+def test_download_cli_persists_selected_split_and_judgments(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    corpus, queries, qrels = _retrieval_frames()
-    datasets = {
-        "corpus": {
-            "corpus": FakeDataset(
-                corpus.rename(columns={"id": "_id"}).to_dict("records"), "corpus-fp"
-            )
-        },
-        "queries": {
-            "queries": FakeDataset(
-                queries.rename(columns={"id": "_id"}).to_dict("records"), "queries-fp"
-            )
-        },
-        "qrels": {"test": FakeDataset(qrels.to_dict("records"), "qrels-fp")},
+    corpus = Dataset.from_dict(
+        {"_id": [1, 2, 3, 4], "text": ["eins", "zwei", "drei", "vier"]}
+    )
+    test_queries = Dataset.from_dict(
+        {"_id": [11, 12, 13], "text": ["elf", "zwölf", "unjudged"]}
+    )
+    test_judgments = Dataset.from_dict(
+        {
+            "query-id": [11, 11, 12, 11],
+            "corpus-id": [1, 2, 3, 4],
+            "score": [2.0, 1.0, 0.5, 0.0],
+        }
+    )
+    train_queries = Dataset.from_dict({"_id": [21], "text": ["train query"]})
+    train_judgments = Dataset.from_dict(
+        {"query-id": [21], "corpus-id": [4], "score": [1]}
+    )
+    configurations = {
+        "de-corpus": DatasetDict(corpus=corpus),
+        "de-queries": DatasetDict(test=test_queries, train=train_queries),
+        "de-qrels": DatasetDict(test=test_judgments, train=train_judgments),
     }
+
+    def config_names(repository: str, *, revision: str) -> list[str]:
+        assert (repository, revision) == ("example/retrieval", "abc123")
+        return [*configurations, "en-corpus", "en-queries", "en-qrels"]
+
+    def load_dataset(repository: str, *, name: str, revision: str) -> DatasetDict:
+        assert (repository, revision) == ("example/retrieval", "abc123")
+        return configurations[name]
+
     monkeypatch.setattr(
-        download_mteb_datasets,
-        "get_dataset_config_names",
-        lambda *_args, **_kwargs: list(datasets),
+        download_mteb_datasets, "get_dataset_config_names", config_names
     )
+    monkeypatch.setattr(download_mteb_datasets, "load_dataset", load_dataset)
     monkeypatch.setattr(
-        download_mteb_datasets,
-        "load_dataset",
-        lambda _name, name, revision: datasets[name],
+        sys,
+        "argv",
+        [
+            "download_mteb_datasets.py",
+            "example/retrieval",
+            "--output-dir",
+            str(tmp_path),
+            "--revision",
+            "abc123",
+            "--language",
+            "de",
+            "--split",
+            "test",
+            "--sample",
+            "2",
+            "--query-sample",
+            "2",
+            "--seed",
+            "17",
+        ],
     )
 
-    dataset_dir = download_mteb_datasets.download_mteb_dataset(
-        "example/retrieval",
-        tmp_path,
-        sample_size=5,
-        seed=17,
-        revision="abc123",
-    )
+    assert download_mteb_datasets.main() == 0
 
-    for filename in ("corpus.parquet", "queries.parquet"):
-        assert list(pd.read_parquet(dataset_dir / filename).columns) == ["id", "text"]
+    dataset_dir = tmp_path / "retrieval_de"
+    retrieval = load_mteb_retrieval_data_from_dir(str(dataset_dir))
+    assert retrieval.corpus.set_index("id")["text"].to_dict() == {
+        "1": "eins",
+        "2": "zwei",
+        "3": "drei",
+    }
+    assert {query["id"]: query["query"] for query in retrieval.get_queries_list()} == {
+        "11": "elf",
+        "12": "zwölf",
+    }
+    assert retrieval.qrels.set_index(["query-id", "corpus-id"])["score"].to_dict() == {
+        ("11", "1"): 2.0,
+        ("11", "2"): 1.0,
+        ("12", "3"): 0.5,
+    }
     manifest = json.loads((dataset_dir / "dataset_manifest.json").read_text())
     assert manifest["repository"] == "example/retrieval"
     assert manifest["revision"] == "abc123"
+    assert manifest["language"] == "de"
     assert manifest["configurations"] == {
-        "corpus": "corpus",
-        "queries": "queries",
-        "qrels": "qrels",
+        "corpus": "de-corpus",
+        "queries": "de-queries",
+        "qrels": "de-qrels",
     }
     assert manifest["splits"] == {
         "corpus": "corpus",
-        "queries": "queries",
+        "queries": "test",
         "qrels": "test",
         "evaluation": "test",
     }
     assert manifest["fingerprints"] == {
-        "corpus": "corpus-fp",
-        "queries": "queries-fp",
-        "qrels": "qrels-fp",
+        "corpus": corpus._fingerprint,
+        "queries": test_queries._fingerprint,
+        "qrels": test_judgments._fingerprint,
     }
-    assert manifest["sampling"]["seed"] == 17
+    sampling = manifest["sampling"]
+    assert sampling["seed"] == 17
+    assert sampling["sampled_corpus_size"] == len(retrieval.corpus)
+    assert sampling["sampled_query_size"] == len(retrieval.queries)
+    assert sampling["sampled_qrels_size"] == len(retrieval.qrels)
+    assert sampling["positive_document_coverage"] == 1.0

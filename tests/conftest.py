@@ -1,13 +1,30 @@
 import sys
+from collections.abc import Callable
+from csv import DictReader
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import tiktoken
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+
+class _CharacterTokenizer:
+    def encode(self, text: str) -> list[int]:
+        return [ord(character) for character in text]
+
+    def decode(self, tokens: list[int]) -> str:
+        return "".join(chr(token) for token in tokens)
+
+
+@pytest.fixture
+def offline_tokenizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise truncation with deterministic tokens and no vocabulary download."""
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda _name: _CharacterTokenizer())
 
 
 @pytest.fixture
@@ -34,7 +51,10 @@ def valid_config(tmp_path: Path) -> dict[str, Any]:
 
 @pytest.fixture
 def evaluation_runtime(
-    monkeypatch: pytest.MonkeyPatch, valid_config: dict[str, Any], tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    valid_config: dict[str, Any],
+    tmp_path: Path,
+    offline_tokenizer: None,
 ) -> SimpleNamespace:
     """Run the evaluation/cache flow with deterministic offline backend boundaries."""
     import numpy as np
@@ -76,6 +96,7 @@ def evaluation_runtime(
     client = SimpleNamespace(collections=collections, close=lambda: closed.append(True))
     monkeypatch.setattr(sys, "argv", ["generate_evals.py"])
     monkeypatch.setattr(generate_evals, "register_cleanup_handlers", lambda: None)
+    monkeypatch.setattr(generate_evals, "load_dotenv", lambda: False)
     monkeypatch.setattr(generate_evals, "version", lambda _package: "test-version")
     monkeypatch.setattr(generate_evals, "load_config", lambda _path: config)
     monkeypatch.setattr(
@@ -110,3 +131,17 @@ def evaluation_runtime(
         client=client,
         closed=closed,
     )
+
+
+@pytest.fixture
+def read_evaluation_rows(
+    evaluation_runtime: SimpleNamespace,
+) -> Callable[[], list[dict[str, str]]]:
+    """Read the most recent CSV report produced by the evaluation CLI."""
+    output_dir = Path(evaluation_runtime.config["output"]["results_dir"])
+
+    def read() -> list[dict[str, str]]:
+        with max(output_dir.glob("results_*.csv")).open(newline="") as report:
+            return list(DictReader(report))
+
+    return read

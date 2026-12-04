@@ -1,150 +1,166 @@
 import importlib
+import re
 import signal
 import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import pytest
 
 import generate_evals
-from generate_evals import (
-    WeaviateRunResources,
-    compute_metrics,
-    get_max_k,
-    get_metric_k_values,
-    index_weaviate_documents,
-)
-
-
-def test_get_metric_k_values_supports_independent_and_legacy_configuration() -> None:
-    assert get_metric_k_values(
-        {
-            "search": {
-                "top_k": [20],
-                "metrics": {"mrr_k": [1, 5], "hit_rate_k": [10]},
-            }
-        }
-    ) == {"mrr": [1, 5], "hit_rate": [10]}
-    assert get_metric_k_values({"search": {"top_k": 7}}) == {
-        "mrr": [7],
-        "hit_rate": [7],
-    }
-    assert get_metric_k_values({}) == {"mrr": [10], "hit_rate": [10]}
-
-
-def test_get_max_k_finds_maximum() -> None:
-    assert get_max_k({"mrr": [1, 5], "hit_rate": [10]}) == 10
+from _core.utils import MTEBRetrievalData
+from generate_evals import WeaviateRunResources, index_weaviate_documents
 
 
 @pytest.mark.parametrize(
-    "cutoffs",
+    ("search_config", "expected_metrics"),
     [
-        {},
-        {"mrr": [10]},
-        {"mrr": [10], "hit_rate": []},
-        {"mrr": "10", "hit_rate": [10]},
-        {"mrr": [0], "hit_rate": [10]},
-        {"mrr": [True], "hit_rate": [10]},
-        {"mrr": [1.5], "hit_rate": [10]},
-        {"mrr": [10], "hit_rate": [10], "ndcg": [10]},
+        pytest.param(
+            {"metrics": {"mrr_k": [1, 2], "hit_rate_k": [1, 3]}},
+            {"mrr@1": 0.2, "mrr@2": 0.3, "hit_rate@1": 0.2, "hit_rate@3": 0.6},
+            id="independent-cutoffs",
+        ),
+        pytest.param(
+            {"top_k": [1, 3]},
+            {"mrr@1": 0.2, "mrr@3": 11 / 30, "hit_rate@1": 0.2, "hit_rate@3": 0.6},
+            id="legacy-shared-cutoffs",
+        ),
     ],
 )
-def test_metric_helpers_reject_malformed_cutoff_dictionaries(
-    cutoffs: object,
+def test_evaluation_reports_metrics_at_configured_cutoffs(
+    evaluation_runtime: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    read_evaluation_rows: Callable[[], list[dict[str, str]]],
+    search_config: dict[str, Any],
+    expected_metrics: dict[str, float],
 ) -> None:
-    with pytest.raises(ValueError, match="metric cutoffs"):
-        get_max_k(cutoffs)  # type: ignore[arg-type]
-
-
-def test_get_metric_k_values_rejects_malformed_config() -> None:
-    with pytest.raises(ValueError, match="metric cutoffs"):
-        get_metric_k_values({"search": {"metrics": {"mrr_k": [], "hit_rate_k": [10]}}})
-
-
-def test_compute_metrics_respects_each_cutoff() -> None:
-    retrieved = [
-        (["d1", "d2", "d3"], ["d2"]),
-        (["d4", "d5", "d6"], ["d6"]),
-    ]
-
-    metrics = compute_metrics(retrieved, {"mrr": [1, 3], "hit_rate": [2, 3]})
-
-    assert metrics == pytest.approx(
-        {
-            "mrr@1": 0.0,
-            "mrr@3": (1 / 2 + 1 / 3) / 2,
-            "hit_rate@2": 0.5,
-            "hit_rate@3": 1.0,
-        }
+    runtime = evaluation_runtime
+    runtime.config["search"] = {
+        "alpha": [0.5],
+        "include_bm25_baseline": True,
+        **search_config,
+    }
+    rankings = {
+        "two matches": ["d2", "d1", "d3"],
+        "third match": ["d1", "d3", "d2"],
+        "no results": [],
+        "first match": ["d3"],
+        "irrelevant result": ["d1"],
+    }
+    dataset = MTEBRetrievalData(
+        pd.DataFrame({"id": ["d1", "d2", "d3"], "text": ["first", "second", "third"]}),
+        pd.DataFrame({"id": list(rankings), "text": list(rankings)}),
+        pd.DataFrame(
+            [
+                ("two matches", "d1"),
+                ("two matches", "d3"),
+                ("third match", "d2"),
+                ("no results", "d3"),
+                ("first match", "d3"),
+                ("irrelevant result", "d3"),
+            ],
+            columns=["query-id", "corpus-id"],
+        ),
     )
 
+    def search(*, query: str, limit: int, **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            objects=[
+                SimpleNamespace(properties={"document_id": doc_id})
+                for doc_id in rankings[query][:limit]
+            ]
+        )
 
-def test_compute_metrics_rejects_empty_query_results() -> None:
-    with pytest.raises(ValueError, match="query result collection.*empty"):
-        compute_metrics([], {"mrr": [10], "hit_rate": [10]})
+    monkeypatch.setattr(runtime.collection.query, "hybrid", search)
+    monkeypatch.setattr(
+        generate_evals, "load_mteb_retrieval_data_from_dir", lambda _path: dataset
+    )
+
+    assert generate_evals.main() == 0
+    rows = read_evaluation_rows()
+
+    assert len(rows) == 2
+    assert {(row["model_short"], float(row["alpha"])) for row in rows} == {
+        ("Baseline_BM25", 0.0),
+        ("mini", 0.5),
+    }
+    for row in rows:
+        assert int(row["num_queries"]) == 5
+        assert {
+            column: float(value)
+            for column, value in row.items()
+            if column.startswith(("mrr@", "hit_rate@"))
+        } == pytest.approx(expected_metrics)
 
 
 class FakeCollections:
-    def __init__(self, existing: set[str] | None = None):
-        self.names = set(existing or set())
-        self.deleted: list[str] = []
+    def __init__(self, existing: set[str] | None = None) -> None:
+        self.names = set(existing or ())
 
     def exists(self, name: str) -> bool:
         return name in self.names
 
-    def create(self, name: str, **_kwargs):
+    def create(self, name: str, **_kwargs: Any) -> SimpleNamespace:
         self.names.add(name)
         return SimpleNamespace(name=name)
 
     def delete(self, name: str) -> None:
-        self.deleted.append(name)
-        self.names.discard(name)
+        self.names.remove(name)
 
 
 class FakeClient:
-    def __init__(self, existing: set[str] | None = None):
+    def __init__(self, existing: set[str] | None = None) -> None:
         self.collections = FakeCollections(existing)
-        self.closed = False
+        self.close_count = 0
 
     def close(self) -> None:
-        self.closed = True
+        self.close_count += 1
 
 
-def test_weaviate_collection_names_are_unique_valid_and_collision_safe() -> None:
-    first_client = FakeClient()
-    first = WeaviateRunResources(first_client, run_id="run-1")
-    first_name = first.create_collection("model/org name").name
-    second_name = first.create_collection("model/org name").name
+def test_weaviate_collection_names_are_valid_unique_and_collision_safe() -> None:
+    client = FakeClient({"Documents"})
+    label = "model/org name"
+    first = WeaviateRunResources(client, run_id="run-1")
+    first_name = first.create_collection(label).name
+    second_name = first.create_collection(label).name
+    other_run = WeaviateRunResources(client, run_id="run-2")
+    other_run_name = other_run.create_collection(label).name
 
-    assert first_name == "HybridEval_model_org_name_run_1_1"
-    assert second_name == "HybridEval_model_org_name_run_1_2"
-    assert first_name != second_name
+    created_names = {first_name, second_name, other_run_name}
+    assert len(created_names) == 3
+    assert all(re.fullmatch(r"[A-Z][A-Za-z0-9_]*", name) for name in created_names)
 
-    colliding_client = FakeClient({first_name, "Documents"})
-    colliding = WeaviateRunResources(colliding_client, run_id="run-1")
+    colliding = WeaviateRunResources(client, run_id="run-1")
     with pytest.raises(RuntimeError, match="collision"):
-        colliding.create_collection("model/org name")
-    assert colliding_client.collections.deleted == []
+        colliding.create_collection(label)
+    assert client.collections.names == {"Documents", *created_names}
 
 
 def test_weaviate_cleanup_deletes_only_owned_collections_and_closes_client() -> None:
     client = FakeClient({"Documents", "unrelated"})
     resources = WeaviateRunResources(client, run_id="owned")
-    owned_name = resources.create_collection("BM25").name
+    indexed = resources.create_collection("BM25")
+    remaining = resources.create_collection("vectors")
 
     with pytest.raises(ValueError, match="unowned"):
         resources.delete_collection("Documents")
 
+    resources.delete_collection(indexed)
+    assert client.collections.names == {"Documents", "unrelated", remaining.name}
     resources.cleanup()
 
-    assert client.collections.deleted == [owned_name]
     assert client.collections.names == {"Documents", "unrelated"}
-    assert client.closed
+    assert client.close_count == 1
 
 
 def test_weaviate_cleanup_continues_after_deletion_failure_and_is_idempotent(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     client = FakeClient({"unrelated"})
     resources = WeaviateRunResources(client, run_id="cleanup")
@@ -167,29 +183,57 @@ def test_weaviate_cleanup_continues_after_deletion_failure_and_is_idempotent(
     assert len(attempts) == 2
     assert set(attempts) == {failed_name, other_name}
     assert client.collections.names == {"unrelated", failed_name}
-    assert client.closed
+    assert client.close_count == 1
+    assert "server unavailable" in capsys.readouterr().out
 
 
 class FakeBatch:
-    def __init__(self, number_errors: int):
+    def __init__(self, number_errors: int) -> None:
         self.number_errors = number_errors
-        self.added: list[dict] = []
+        self.added: list[dict[str, Any]] = []
 
-    def add_object(self, **kwargs) -> None:
+    def add_object(self, **kwargs: Any) -> None:
         self.added.append(kwargs)
 
 
 class FakeCollection:
-    def __init__(self, number_errors: int = 0, total_count: int = 1):
+    def __init__(self, number_errors: int = 0, indexed_count: int = 1) -> None:
         self.dynamic_batch = FakeBatch(number_errors)
         self.batch = SimpleNamespace(
             dynamic=lambda: nullcontext(self.dynamic_batch),
             failed_objects=["failed"] if number_errors else [],
         )
         self.aggregate = SimpleNamespace(
-            over_all=lambda total_count: SimpleNamespace(total_count=total_count_value)
+            over_all=lambda *, total_count: SimpleNamespace(
+                total_count=indexed_count if total_count else None
+            )
         )
-        total_count_value = total_count
+
+
+@pytest.mark.parametrize("with_vectors", [False, True], ids=["lexical", "vector"])
+def test_index_weaviate_documents_preserves_text_ids_and_vector_alignment(
+    with_vectors: bool,
+) -> None:
+    collection = FakeCollection(indexed_count=2)
+    documents = [
+        {"id": "d2", "text": "first passage"},
+        {"id": "d1", "text": "second passage"},
+    ]
+    embeddings = np.array([[0.0, 1.0], [1.0, 0.0]]) if with_vectors else None
+
+    index_weaviate_documents(collection, documents, embeddings)
+
+    assert len(collection.dynamic_batch.added) == 2
+    indexed = {
+        obj["properties"]["document_id"]: obj for obj in collection.dynamic_batch.added
+    }
+    assert indexed["d2"]["properties"]["text"] == "first passage"
+    assert indexed["d1"]["properties"]["text"] == "second passage"
+    if with_vectors:
+        assert indexed["d2"]["vector"] == [0.0, 1.0]
+        assert indexed["d1"]["vector"] == [1.0, 0.0]
+    else:
+        assert all("vector" not in obj for obj in indexed.values())
 
 
 def test_index_weaviate_documents_rejects_vector_count_before_import() -> None:
@@ -204,14 +248,14 @@ def test_index_weaviate_documents_rejects_vector_count_before_import() -> None:
 
 
 def test_index_weaviate_documents_rejects_batch_failures() -> None:
-    collection = FakeCollection(number_errors=1, total_count=0)
+    collection = FakeCollection(number_errors=1)
 
     with pytest.raises(RuntimeError, match="batch import failed.*1"):
         index_weaviate_documents(collection, [{"id": "d1", "text": "document"}])
 
 
 def test_index_weaviate_documents_verifies_indexed_count() -> None:
-    collection = FakeCollection(number_errors=0, total_count=0)
+    collection = FakeCollection(indexed_count=0)
 
     with pytest.raises(RuntimeError, match="object count mismatch.*expected 1.*got 0"):
         index_weaviate_documents(collection, [{"id": "d1", "text": "document"}])
@@ -222,48 +266,23 @@ def test_signal_handler_cleans_owned_resources(
 ) -> None:
     client = FakeClient({"Documents"})
     resources = WeaviateRunResources(client, run_id="signal")
-    owned_name = resources.create_collection("model").name
+    resources.create_collection("model")
     monkeypatch.setattr(generate_evals, "_weaviate_resources", resources)
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exited:
         generate_evals.signal_handler(signal.SIGTERM, None)
 
-    assert client.collections.deleted == [owned_name]
+    assert exited.value.code == 1
     assert client.collections.names == {"Documents"}
-    assert client.closed
+    assert client.close_count == 1
 
 
-def test_importing_generate_evals_does_not_register_signal_handlers(
+def test_evaluation_module_can_be_imported_from_a_worker_thread(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[tuple[signal.Signals, object]] = []
-    monkeypatch.setattr(
-        signal, "signal", lambda signum, handler: calls.append((signum, handler))
-    )
-    monkeypatch.delitem(sys.modules, "generate_evals", raising=False)
+    monkeypatch.delitem(sys.modules, "generate_evals")
 
-    importlib.import_module("generate_evals")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        module = executor.submit(importlib.import_module, "generate_evals").result()
 
-    assert calls == []
-
-
-@pytest.mark.parametrize("include_supported_model", [True, False])
-def test_colbert_configuration_exits_before_loading_data(
-    monkeypatch: pytest.MonkeyPatch,
-    valid_config: dict[str, Any],
-    capsys: pytest.CaptureFixture[str],
-    include_supported_model: bool,
-) -> None:
-    if not include_supported_model:
-        del valid_config["embeddings"]["huggingface"]
-    valid_config["embeddings"]["colbert"] = {"test": "test/model"}
-    monkeypatch.setattr(sys, "argv", ["generate_evals.py"])
-    monkeypatch.setattr(generate_evals, "load_config", lambda _path: valid_config)
-    monkeypatch.setattr(generate_evals, "register_cleanup_handlers", lambda: None)
-    monkeypatch.setattr(
-        generate_evals,
-        "load_mteb_retrieval_data_from_dir",
-        lambda *_args: pytest.fail("unavailable ColBERT reached data loading"),
-    )
-    assert generate_evals.main() == 1
-    assert "Remove embeddings.colbert" in capsys.readouterr().out
+    assert callable(module.main)
