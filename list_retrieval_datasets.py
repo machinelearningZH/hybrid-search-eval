@@ -93,73 +93,40 @@ def _resolve_benchmark_name(user_value: str, default_version: str = "v2") -> str
 
     # Build an alias/name lookup table from get_benchmarks()
     benchmarks = mteb.get_benchmarks()
-    name_set = {b.name for b in benchmarks}
     alias_to_name = {}
     for b in benchmarks:
         alias_to_name[b.name] = b.name
         for a in getattr(b, "aliases", ()) or ():
             alias_to_name[a] = b.name
 
-    def exists(name: str) -> bool:
-        return name in alias_to_name or name in name_set
+    match = _MTEB_BENCH_RE.match(raw)
+    if match:
+        if match.group("suite") != "MTEB":
+            return alias_to_name.get(raw, raw)
+        lang = match.group("lang")
+        version = match.group("ver")
+        version = version.strip() if version else default_version
+    elif raw.isalpha() and 2 <= len(raw) <= 3:
+        lang = raw
+        version = default_version
+    else:
+        return raw
 
-    # Case A: looks like "Suite(lang, ver)"
-    m = _MTEB_BENCH_RE.match(raw)
-    if m:
-        suite = m.group("suite")
-        lang = m.group("lang")
-        ver_raw = m.group("ver")
-        ver = ver_raw.strip() if ver_raw else default_version
+    prefix = f"MTEB({_normalize_lang_code(lang)}, "
+    candidate = f"{prefix}{version})"
+    if candidate in alias_to_name:
+        return alias_to_name[candidate]
 
-        # Only normalize language codes for MTEB(...) style suites (safe, user-requested behavior)
-        if suite == "MTEB":
-            lang_norm = _normalize_lang_code(lang)
-            candidate = f"{suite}({lang_norm}, {ver})"
-        else:
-            candidate = raw  # leave other suites untouched
+    candidates = [b.name for b in benchmarks if b.name.startswith(prefix)]
+    if candidates:
+        best = max(
+            candidates, key=lambda name: _version_rank(name.split(",")[-1].rstrip(")"))
+        )
+        _warn(f'Benchmark "{candidate}" not found; falling back to "{best}".')
+        return best
 
-        if exists(candidate):
-            return alias_to_name.get(candidate, candidate)
-
-        # If it's MTEB(lang, ver) and doesn't exist, try best fallback among MTEB(lang, *)
-        if suite == "MTEB":
-            lang_norm = _normalize_lang_code(lang)
-            prefix = f"MTEB({lang_norm}, "
-            candidates = [b.name for b in benchmarks if b.name.startswith(prefix)]
-            if candidates:
-                best = max(
-                    candidates,
-                    key=lambda n: _version_rank(n.split(",")[-1].rstrip(")")),
-                )
-                _warn(f'Benchmark "{candidate}" not found; falling back to "{best}".')
-                return best
-
-        # Otherwise, let mteb.get_benchmark raise a helpful KeyError downstream
-        return candidate
-
-    # Case B: language shorthand like "de" or "deu"
-    if raw.isalpha() and 2 <= len(raw) <= 3:
-        lang_norm = _normalize_lang_code(raw)
-        candidate = f"MTEB({lang_norm}, {default_version})"
-        if exists(candidate):
-            return alias_to_name.get(candidate, candidate)
-
-        # Fallback: any MTEB(lang_norm, *)
-        prefix = f"MTEB({lang_norm}, "
-        candidates = [b.name for b in benchmarks if b.name.startswith(prefix)]
-        if candidates:
-            best = max(
-                candidates,
-                key=lambda n: _version_rank(n.split(",")[-1].rstrip(")")),
-            )
-            _warn(f'Benchmark "{candidate}" not found; falling back to "{best}".')
-            return best
-
-        # No MTEB(...) benchmarks for that language; return candidate and let KeyError happen later
-        return candidate
-
-    # Case C: exact benchmark name like "BEIR"
-    return raw
+    # Let mteb.get_benchmark report an unknown selector.
+    return candidate
 
 
 console = Console(stderr=True)
@@ -331,23 +298,17 @@ def main() -> int:
 
     # Deduplicate to "all HF datasets" (unique repos/revisions), optionally including task lists
     if not args.no_dedupe:
-        grouped: dict[tuple[str, str], dict[str, Any]] = {}
         tasks_by_ds: dict[tuple[str, str], list[str]] = defaultdict(list)
 
         for r in per_task_rows:
             key = (r["dataset_path"], r["dataset_revision"])
             tasks_by_ds[key].append(r["task_name"])
-            if key not in grouped:
-                grouped[key] = {
-                    "dataset_path": r["dataset_path"],
-                    "dataset_revision": r["dataset_revision"],
-                }
 
         rows: list[dict[str, Any]] = []
-        for key, base in sorted(grouped.items(), key=lambda x: (x[0][0], x[0][1])):
-            row = dict(base)
+        for path, revision in sorted(tasks_by_ds):
+            row: dict[str, Any] = {"dataset_path": path, "dataset_revision": revision}
             if args.include_task_names:
-                row["tasks"] = sorted(set(tasks_by_ds[key]))
+                row["tasks"] = sorted(set(tasks_by_ds[path, revision]))
             rows.append(row)
     else:
         # One row per task
@@ -388,10 +349,10 @@ def main() -> int:
             if out_f is sys.stdout and rows:
                 # Use rich Table for stdout text output
                 table = Table(show_header=True, header_style="bold magenta")
+                table.add_column("Dataset Path", style="cyan")
+                table.add_column("Revision", style="green")
 
                 if args.no_dedupe:
-                    table.add_column("Dataset Path", style="cyan")
-                    table.add_column("Revision", style="green")
                     table.add_column("Task Type", style="yellow")
                     table.add_column("Task Name", style="blue")
                     for r in rows:
@@ -401,19 +362,16 @@ def main() -> int:
                             r["task_type"],
                             r["task_name"],
                         )
+                elif args.include_task_names:
+                    table.add_column("Tasks", style="yellow")
+                    for r in rows:
+                        tasks_str = ", ".join(r.get("tasks", []))
+                        table.add_row(
+                            r["dataset_path"], r["dataset_revision"], tasks_str
+                        )
                 else:
-                    table.add_column("Dataset Path", style="cyan")
-                    table.add_column("Revision", style="green")
-                    if args.include_task_names:
-                        table.add_column("Tasks", style="yellow")
-                        for r in rows:
-                            tasks_str = ", ".join(r.get("tasks", []))
-                            table.add_row(
-                                r["dataset_path"], r["dataset_revision"], tasks_str
-                            )
-                    else:
-                        for r in rows:
-                            table.add_row(r["dataset_path"], r["dataset_revision"])
+                    for r in rows:
+                        table.add_row(r["dataset_path"], r["dataset_revision"])
                 console_out.print(table)
             else:
                 # Plain text output for files or when no rich formatting

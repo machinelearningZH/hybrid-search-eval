@@ -8,31 +8,23 @@ import pytest
 import generate_evals
 
 
-@pytest.mark.parametrize("backend", ["huggingface", "colbert"])
 @pytest.mark.parametrize("failure", [None, "documents", "queries", "retrieval"])
 def test_models_are_released_on_success_and_failure(
     evaluation_runtime: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
-    backend: str,
     failure: str | None,
 ) -> None:
     runtime = evaluation_runtime
     runtime.config["embeddings"]["device"] = "cuda"
     runtime.config["search"]["alpha"] = [1.0]
-    if backend == "colbert":
-        runtime.config["embeddings"][backend] = runtime.config["embeddings"].pop(
-            "huggingface"
-        )
     references: list[weakref.ReferenceType[Any]] = []
     events: list[str] = []
 
     class Model:
-        def encode(self, texts: list[str], **_kwargs: Any) -> Any:
+        def encode(self, texts: list[str], **_kwargs: Any) -> np.ndarray:
             stage = "documents" if texts[0] == "first" else "queries"
             if stage == failure:
                 raise ValueError(f"failed {stage}")
-            if backend == "colbert":
-                return [np.ones((2, 3)) for _text in texts]
             return np.ones((len(texts), 3))
 
     def create_model(*_args: Any, **_kwargs: Any) -> Model:
@@ -55,11 +47,6 @@ def test_models_are_released_on_success_and_failure(
         raise RuntimeError("retrieval failed")
 
     monkeypatch.setattr(generate_evals, "SentenceTransformer", create_model)
-    monkeypatch.setattr(
-        generate_evals,
-        "load_pylate",
-        lambda: (SimpleNamespace(ColBERT=create_model), runtime.rank),
-    )
     monkeypatch.setattr(generate_evals.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
         generate_evals.torch.backends.mps, "is_available", lambda: False
@@ -68,7 +55,6 @@ def test_models_are_released_on_success_and_failure(
     monkeypatch.setattr(generate_evals.torch.cuda, "empty_cache", empty_cache)
     if failure == "retrieval":
         monkeypatch.setattr(runtime.collection.query, "hybrid", fail_retrieval)
-        monkeypatch.setattr(runtime.rank, "rerank", fail_retrieval)
         with pytest.raises(RuntimeError, match="retrieval failed"):
             generate_evals.main()
     else:

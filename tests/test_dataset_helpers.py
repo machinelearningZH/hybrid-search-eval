@@ -1,6 +1,7 @@
 import io
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -10,8 +11,6 @@ import download_mteb_datasets
 import list_retrieval_datasets
 from download_mteb_datasets import (
     DatasetConfigs,
-    detect_dataset_structure,
-    get_id_column,
     resolve_dataset_configs,
     sample_retrieval_frames,
     select_dataset_splits,
@@ -37,6 +36,29 @@ def test_benchmark_fallback_selects_highest_version(
     assert list_retrieval_datasets._resolve_benchmark_name(selector) == "MTEB(deu, v10)"
 
 
+@pytest.mark.parametrize(
+    ("selector", "expected"),
+    [
+        ("BEIR", "BEIR"),
+        ("MTEB(de)", "MTEB(deu, v2)"),
+        ("Custom(de)", "MTEB(deu, v2)"),
+        ("Custom(de, v2)", "Custom(de, v2)"),
+    ],
+)
+def test_benchmark_selector_preserves_exact_names_and_resolves_aliases(
+    monkeypatch: pytest.MonkeyPatch, selector: str, expected: str
+) -> None:
+    benchmarks = [
+        SimpleNamespace(name="BEIR"),
+        SimpleNamespace(name="MTEB(deu, v2)", aliases=["Custom(de)"]),
+    ]
+    monkeypatch.setitem(
+        sys.modules, "mteb", SimpleNamespace(get_benchmarks=lambda: benchmarks)
+    )
+
+    assert list_retrieval_datasets._resolve_benchmark_name(selector) == expected
+
+
 def test_dataset_listing_leaves_stdout_open(monkeypatch: pytest.MonkeyPatch) -> None:
     output = io.StringIO()
     monkeypatch.setattr(sys, "argv", ["list_retrieval_datasets.py", "--format", "csv"])
@@ -46,6 +68,34 @@ def test_dataset_listing_leaves_stdout_open(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert list_retrieval_datasets.main() == 0
     assert not output.closed
+
+
+def test_dataset_listing_groups_tasks_by_repository_and_revision(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tasks = [
+        SimpleNamespace(
+            metadata={
+                "name": name,
+                "type": "Retrieval",
+                "dataset": {"path": "example/retrieval", "revision": revision},
+            }
+        )
+        for name, revision in [("Z", "a"), ("A", "b"), ("A", "a"), ("Z", "a")]
+    ]
+    monkeypatch.setattr(list_retrieval_datasets, "_load_tasks", lambda args: tasks)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["list_retrieval_datasets.py", "--format", "csv", "--include-task-names"],
+    )
+
+    assert list_retrieval_datasets.main() == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "dataset_path,dataset_revision,tasks",
+        "example/retrieval,a,A;Z",
+        "example/retrieval,b,A",
+    ]
 
 
 def test_dataset_listing_closes_file_when_writing_fails(
@@ -103,49 +153,6 @@ def test_filter_tasks_by_type_reads_dict_and_object_metadata() -> None:
     assert (
         _filter_tasks_by_type(tasks, ("Retrieval", "InstructionRetrieval")) == tasks[:2]
     )
-
-
-def test_get_id_column_prefers_mteb_id_and_reports_missing_column() -> None:
-    assert get_id_column(SimpleNamespace(column_names=["id", "_id"])) == "_id"
-    assert get_id_column(SimpleNamespace(column_names=["id"])) == "id"
-    with pytest.raises(ValueError, match="No ID column found"):
-        get_id_column(SimpleNamespace(column_names=["text"]))
-
-
-def test_detect_dataset_structure_recognizes_complete_language_groups(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        download_mteb_datasets,
-        "get_dataset_config_names",
-        lambda _: [
-            "en-corpus",
-            "en-queries",
-            "en-qrels",
-            "de-corpus",
-            "de-queries",
-            "incomplete-corpus",
-        ],
-    )
-
-    assert detect_dataset_structure("example/dataset") == (True, ["en"])
-
-
-def test_detect_dataset_structure_handles_standard_and_failed_discovery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        download_mteb_datasets,
-        "get_dataset_config_names",
-        lambda _: ["corpus", "queries", "qrels"],
-    )
-    assert detect_dataset_structure("example/standard") == (False, [])
-
-    def raise_error(_: str) -> list[str]:
-        raise RuntimeError("offline")
-
-    monkeypatch.setattr(download_mteb_datasets, "get_dataset_config_names", raise_error)
-    assert detect_dataset_structure("example/unavailable") == (False, [])
 
 
 def test_resolve_dataset_configs_supports_standard_and_multilingual_layouts() -> None:
@@ -250,19 +257,26 @@ class FakeDataset:
     def __init__(self, rows: list[dict[str, object]], fingerprint: str):
         self._frame = pd.DataFrame(rows)
         self._fingerprint = fingerprint
-        self.column_names = self._frame.columns.tolist()
 
     def to_pandas(self) -> pd.DataFrame:
         return self._frame.copy()
 
 
 def test_download_writes_selection_and_sampling_manifest(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     corpus, queries, qrels = _retrieval_frames()
     datasets = {
-        "corpus": {"corpus": FakeDataset(corpus.to_dict("records"), "corpus-fp")},
-        "queries": {"queries": FakeDataset(queries.to_dict("records"), "queries-fp")},
+        "corpus": {
+            "corpus": FakeDataset(
+                corpus.rename(columns={"id": "_id"}).to_dict("records"), "corpus-fp"
+            )
+        },
+        "queries": {
+            "queries": FakeDataset(
+                queries.rename(columns={"id": "_id"}).to_dict("records"), "queries-fp"
+            )
+        },
         "qrels": {"test": FakeDataset(qrels.to_dict("records"), "qrels-fp")},
     }
     monkeypatch.setattr(
@@ -284,6 +298,8 @@ def test_download_writes_selection_and_sampling_manifest(
         revision="abc123",
     )
 
+    for filename in ("corpus.parquet", "queries.parquet"):
+        assert list(pd.read_parquet(dataset_dir / filename).columns) == ["id", "text"]
     manifest = json.loads((dataset_dir / "dataset_manifest.json").read_text())
     assert manifest["repository"] == "example/retrieval"
     assert manifest["revision"] == "abc123"

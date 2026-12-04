@@ -1,4 +1,3 @@
-import builtins
 import importlib
 import signal
 import sys
@@ -248,41 +247,18 @@ def test_importing_generate_evals_does_not_register_signal_handlers(
     assert calls == []
 
 
-def test_importing_generate_evals_does_not_require_pylate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original_import = builtins.__import__
-
-    def without_pylate(name: str, *args: object, **kwargs: object) -> object:
-        if name == "pylate" or name.startswith("pylate."):
-            raise ModuleNotFoundError("No module named 'pylate'", name="pylate")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", without_pylate)
-    module = importlib.reload(sys.modules["generate_evals"])
-
-    with pytest.raises(ImportError, match="temporarily unavailable"):
-        module.load_pylate()
-
-
-def test_load_pylate_rejects_even_an_installed_backend(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    backend = SimpleNamespace(models=object(), rank=object())
-    monkeypatch.setitem(sys.modules, "pylate", backend)
-
-    with pytest.raises(ImportError, match="vulnerable dependencies"):
-        generate_evals.load_pylate()
-
-
+@pytest.mark.parametrize("include_supported_model", [True, False])
 def test_colbert_configuration_exits_before_loading_data(
     monkeypatch: pytest.MonkeyPatch,
     valid_config: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    include_supported_model: bool,
 ) -> None:
-    valid_config["embeddings"] = {"colbert": {"test": "test/model"}}
+    if not include_supported_model:
+        del valid_config["embeddings"]["huggingface"]
+    valid_config["embeddings"]["colbert"] = {"test": "test/model"}
     monkeypatch.setattr(sys, "argv", ["generate_evals.py"])
     monkeypatch.setattr(generate_evals, "load_config", lambda _path: valid_config)
-    monkeypatch.setattr(generate_evals, "validate_config", lambda *_args: [])
     monkeypatch.setattr(generate_evals, "register_cleanup_handlers", lambda: None)
     monkeypatch.setattr(
         generate_evals,
@@ -290,3 +266,4 @@ def test_colbert_configuration_exits_before_loading_data(
         lambda *_args: pytest.fail("unavailable ColBERT reached data loading"),
     )
     assert generate_evals.main() == 1
+    assert "Remove embeddings.colbert" in capsys.readouterr().out

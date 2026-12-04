@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 import psutil
 import torch
 import weaviate
+from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
 from sentence_transformers import SentenceTransformer
@@ -32,12 +33,10 @@ from _core.utils import (
     create_memory_visualization,
     create_results_visualization,
     create_tradeoff_visualization,
-    eval_results_exist,
     generate_cache_key,
     generate_dataset_cache_identity,
     generate_eval_cache_key,
     get_openrouter_embeddings,
-    load_colbert_embeddings,
     load_config,
     load_embeddings,
     load_eval_results,
@@ -54,10 +53,8 @@ from _core.utils import (
     print_saved_to_cache,
     repair_snowflake_attention_mask,
     repair_snowflake_buffers,
-    save_colbert_embeddings,
     save_embeddings,
     save_eval_results,
-    truncate_text_to_tokens,
     validate_config,
     validate_embeddings,
 )
@@ -66,15 +63,6 @@ console = Console()
 
 # Global reference used only by CLI cleanup handlers.
 _weaviate_resources: "WeaviateRunResources | None" = None
-
-
-def load_pylate() -> tuple[Any, Any]:
-    """Reject ColBERT until PyLate supports patched dependencies."""
-    raise ImportError(
-        "ColBERT is temporarily unavailable because PyLate pins vulnerable dependencies. "
-        "Remove embeddings.colbert from the configuration and use Hugging Face or "
-        "OpenRouter embedding models."
-    )
 
 
 @dataclass(frozen=True)
@@ -379,6 +367,7 @@ def main() -> int:
         help="Force recomputation of embeddings even if cached versions exist",
     )
     args = parser.parse_args()
+    load_dotenv()
 
     console.print(Panel("🚀 Starting Hybrid Search Evaluation", style="bold magenta"))
 
@@ -403,14 +392,6 @@ def main() -> int:
     console.print(f"📋 Project ID: [yellow]{config['project_id']}[/yellow]")
 
     model_configs = parse_model_configs(config)
-    pylate_models = pylate_rank = None
-    if any(model_config.get("is_colbert", False) for model_config in model_configs):
-        try:
-            pylate_models, pylate_rank = load_pylate()
-        except ImportError as error:
-            console.print(f"[red]{error}[/red]")
-            return 1
-
     # Setup embeddings directory
     embeddings_dir = Path(
         config.get("embeddings", {}).get("cache_dir", "_cache_embeddings")
@@ -441,6 +422,9 @@ def main() -> int:
 
     # Extract dataset identifier for cache keys (use directory name)
     dataset_id = Path(mteb_data_dir).name
+    cache_project_id = (
+        f"{config['project_id']}_{dataset_id}" if dataset_id else config["project_id"]
+    )
 
     console.print(f"   📁 Using MTEB format from: [cyan]{mteb_data_dir}[/cyan]")
     mteb_data = load_mteb_retrieval_data_from_dir(mteb_data_dir)
@@ -451,17 +435,9 @@ def main() -> int:
         f"   📏 Truncating documents to [yellow]{max_document_tokens}[/yellow] tokens"
     )
 
-    # Convert to expected format with truncation
-    documents = []
-    for doc in mteb_data.get_documents_list():
-        documents.append(
-            {
-                "id": doc["id"],
-                "text": truncate_text_to_tokens(doc["text"], max_document_tokens),
-            }
-        )
-
+    documents = mteb_data.get_documents_list(max_tokens=max_document_tokens)
     queries = mteb_data.get_queries_list()
+    # Existing result-cache keys include the retired BM25 candidate limit.
     dataset_cache_identity = generate_dataset_cache_identity(
         mteb_data,
         max_document_tokens,
@@ -527,6 +503,9 @@ def main() -> int:
     try:
         all_results = []
         memory_data = {}  # Track memory consumption per model
+        metric_k_values = get_metric_k_values(config)
+        max_k = get_max_k(metric_k_values)
+        alpha_values = config["search"]["alpha"]
 
         # Check if BM25 baseline should be included
         include_bm25 = config.get("search", {}).get("include_bm25_baseline", True)
@@ -542,39 +521,11 @@ def main() -> int:
             bm25_model_name = "BM25"
             model_short = "Baseline_BM25"
 
-            console.print("   Creating Weaviate collection...", style="cyan")
-            collection = resources.create_collection(
-                "BM25_Baseline",
-                properties=[
-                    Property(name="document_id", data_type=DataType.TEXT),
-                    Property(name="text", data_type=DataType.TEXT),
-                ],
-                vectorizer_config=None,
-            )
-
-            # Index documents without vectors (BM25 only uses text)
-            print_indexing("documents (text only)", len(documents))
-            index_weaviate_documents(collection, documents)
-
-            print_indexed("documents", len(documents))
-
-            # Get per-metric K values and determine max K for retrieval
-            metric_k_values = get_metric_k_values(config)
-            max_k = get_max_k(metric_k_values)
-
-            # Run BM25 experiments (alpha is always 0.0 for BM25)
-            query_texts = [q["query"] for q in queries]
             alpha = 0.0  # Pure lexical search
 
             # Generate cache key for BM25 eval configuration
-            # Include dataset_id to ensure different datasets use different caches
-            eval_project_id = (
-                f"{config['project_id']}_{dataset_id}"
-                if dataset_id
-                else config["project_id"]
-            )
             eval_cache_key = generate_eval_cache_key(
-                eval_project_id,
+                cache_project_id,
                 bm25_model_name,
                 alpha,
                 max_k,
@@ -583,14 +534,28 @@ def main() -> int:
                 cache_identity=retrieval_cache_identity,
             )
 
-            # Check if eval results already exist in cache
-            if not args.force_recompute and eval_results_exist(
-                eval_cache_key, evals_dir, expected_metadata=result_cache_metadata
-            ):
+            cached_result = None
+            if not args.force_recompute:
+                cached_result = load_eval_results(
+                    eval_cache_key, evals_dir, expected_metadata=result_cache_metadata
+                )
+            if cached_result is not None:
                 print_loading_cached("BM25 eval results")
-                cached_result = load_eval_results(eval_cache_key, evals_dir)
                 all_results.append(cached_result)
             else:
+                console.print("   Creating Weaviate collection...", style="cyan")
+                collection = resources.create_collection(
+                    "BM25_Baseline",
+                    properties=[
+                        Property(name="document_id", data_type=DataType.TEXT),
+                        Property(name="text", data_type=DataType.TEXT),
+                    ],
+                    vectorizer_config=None,
+                )
+                print_indexing("documents (text only)", len(documents))
+                index_weaviate_documents(collection, documents)
+                print_indexed("documents", len(documents))
+
                 console.print(
                     f"   Testing BM25: [yellow]alpha={alpha}, max_k={max_k}[/yellow]"
                 )
@@ -599,12 +564,12 @@ def main() -> int:
                 all_retrieved_ids = []
 
                 # Evaluate on all queries (pure lexical search, no embeddings)
-                for query_data, query_text in zip(queries, query_texts):
+                for query_data in queries:
                     relevant_ids = query_data["relevant_ids"]
 
                     # Perform pure lexical search (alpha=0.0) with max_k
                     response = collection.query.hybrid(
-                        query=query_text,
+                        query=query_data["query"],
                         query_properties=["text"],
                         alpha=alpha,
                         limit=max_k,
@@ -637,7 +602,7 @@ def main() -> int:
                 saved_path = save_eval_results(result, eval_cache_key, evals_dir)
                 print_saved_eval_to_cache(saved_path)
 
-            resources.delete_collection(collection)
+                resources.delete_collection(collection)
 
         if not model_configs:
             console.print(
@@ -656,14 +621,7 @@ def main() -> int:
             passage_cache_identity = model_config["passage_cache_identity"]
             cache_identity = model_config["cache_identity"]
             use_openrouter = model_config["is_openrouter"]
-            is_colbert = model_config.get("is_colbert", False)
-            backend = (
-                "openrouter"
-                if use_openrouter
-                else "pylate"
-                if is_colbert
-                else "sentence-transformers"
-            )
+            backend = "openrouter" if use_openrouter else "sentence-transformers"
             backend_identity = {
                 "provider": backend,
                 "version": version("requests" if use_openrouter else backend),
@@ -684,23 +642,14 @@ def main() -> int:
                 **retrieval_cache_identity,
                 "backend": backend_identity,
             }
-            if is_colbert:
-                cache_identity["colbert_tie_break"] = "document_id_ascending"
             document_cache_metadata = {"num_documents": len(documents)}
             query_cache_metadata = {"num_queries": len(queries)}
 
-            model_type_label = "ColBERT" if is_colbert else "Embedding"
             console.print(f"\n{'=' * 100}", style="bold blue")
             console.print(
-                f"📊 Evaluating {model_type_label} model: [bold yellow]{model_name}[/bold yellow] ([dim]{model_id}[/dim])"
+                f"📊 Evaluating Embedding model: [bold yellow]{model_name}[/bold yellow] ([dim]{model_id}[/dim])"
             )
             console.print(f"{'=' * 100}", style="bold blue")
-
-            if is_colbert:
-                console.print(
-                    "   🔷 ColBERT late-interaction model - using MaxSim with optional BM25 fusion",
-                    style="cyan",
-                )
 
             # Get batch size from config
             batch_size = config.get("model", {}).get("embedding_batch_size", 32)
@@ -717,13 +666,6 @@ def main() -> int:
                     style="cyan",
                 )
 
-            # Generate cache keys for embeddings (use model_id for cache key generation)
-            # Include dataset_id to ensure different datasets use different caches
-            cache_project_id = (
-                f"{config['project_id']}_{dataset_id}"
-                if dataset_id
-                else config["project_id"]
-            )
             doc_cache_key = generate_cache_key(
                 cache_project_id,
                 model_id,
@@ -737,13 +679,10 @@ def main() -> int:
                 cache_identity=query_cache_identity,
             )
 
-            load_cached_embeddings = (
-                load_colbert_embeddings if is_colbert else load_embeddings
-            )
             cached_document_data = cached_query_data = None
             if not args.force_recompute:
                 try:
-                    cached_document_data = load_cached_embeddings(
+                    cached_document_data = load_embeddings(
                         doc_cache_key,
                         embeddings_dir,
                         expected_count=len(documents),
@@ -752,11 +691,9 @@ def main() -> int:
                 except (OSError, ValueError, TypeError, KeyError, EOFError, BadZipFile):
                     pass  # Invalid or legacy entries are cache misses.
                 if cached_document_data is not None:
-                    cached_dimension = validate_embeddings(
-                        cached_document_data[0], len(documents), is_colbert=is_colbert
-                    )
+                    cached_dimension = cached_document_data[0].shape[1]
                     try:
-                        cached_query_data = load_cached_embeddings(
+                        cached_query_data = load_embeddings(
                             query_cache_key,
                             embeddings_dir,
                             expected_count=len(queries),
@@ -776,18 +713,10 @@ def main() -> int:
                 cached_document_data is not None and cached_query_data is not None
             )
 
-            # Check if all evals are cached
-            # Get per-metric K values to determine max K for cache key
-            metric_k_values = get_metric_k_values(config)
-            max_k = get_max_k(metric_k_values)
-
-            # ColBERT models support hybrid search too (MaxSim + BM25)
-            alpha_values = config["search"]["alpha"]
-
-            all_evals_cached = True
-            if not args.force_recompute and embeddings_cached:
-                for alpha in alpha_values:
-                    eval_cache_key = generate_eval_cache_key(
+            eval_runs = [
+                (
+                    alpha,
+                    generate_eval_cache_key(
                         cache_project_id,
                         model_id,
                         alpha,
@@ -795,28 +724,30 @@ def main() -> int:
                         model_name,
                         metric_k_values,
                         cache_identity=cache_identity,
-                    )
-                    if not eval_results_exist(
+                    ),
+                )
+                for alpha in alpha_values
+            ]
+            cached_results: dict[str, dict[str, Any]] = {}
+            if not args.force_recompute:
+                for eval_cache_key in dict.fromkeys(key for _, key in eval_runs):
+                    cached_result = load_eval_results(
                         eval_cache_key,
                         evals_dir,
                         expected_metadata=result_cache_metadata,
-                    ):
-                        all_evals_cached = False
-                        break
+                    )
+                    if cached_result is not None:
+                        cached_result["model_short"] = model_name
+                        cached_results[eval_cache_key] = cached_result
 
             # Skip model loading if everything is cached
-            if embeddings_cached and all_evals_cached:
+            if embeddings_cached and all(key in cached_results for _, key in eval_runs):
                 console.print(
                     "   ⚡ [green]All embeddings and evals cached - skipping model load and searches[/green]",
                     style="cyan",
                 )
 
-                # Load cached embeddings metadata for timing info
                 _, doc_metadata = cached_document_data
-                total_embed_time_ms = doc_metadata.get("total_embed_time_ms", 0)
-                avg_embed_time_per_doc_ms = doc_metadata.get(
-                    "avg_embed_time_per_doc_ms", 0
-                )
 
                 # Load memory data from cache for visualization
                 if (
@@ -828,22 +759,9 @@ def main() -> int:
                         "peak_memory_mb": doc_metadata.get("peak_memory_mb", 0.0),
                     }
 
-                # Load all cached eval results
-                for alpha in alpha_values:
-                    eval_cache_key = generate_eval_cache_key(
-                        cache_project_id,
-                        model_id,
-                        alpha,
-                        max_k,
-                        model_name,
-                        metric_k_values,
-                        cache_identity=cache_identity,
-                    )
+                for alpha, eval_cache_key in eval_runs:
                     print_loading_cached(f"eval results for alpha={alpha}")
-                    cached_result = load_eval_results(eval_cache_key, evals_dir)
-                    # Ensure model_short matches current config (in case of stale cache)
-                    cached_result["model_short"] = model_name
-                    all_results.append(cached_result)
+                    all_results.append(cached_results[eval_cache_key])
 
                 # Skip to next model (no model cleanup needed since we didn't load it)
                 continue
@@ -851,23 +769,17 @@ def main() -> int:
             # If we're here, we need to load the model (or prepare for OpenRouter API)
             model = None
             memory_before_mb = get_memory_usage_mb()
-            memory_after_model_mb = memory_before_mb  # Default for API models
-
             try:
                 if use_openrouter:
                     console.print(
                         f"   Using OpenRouter API for model: [yellow]{model_id}[/yellow]",
                         style="cyan",
                     )
-                    # Get OpenRouter batch size from config
-                    openrouter_batch_size = (
-                        config.get("embeddings", {})
-                        .get("openrouter", {})
-                        .get("settings", {})
-                        .get("api_batch_size", 100)
-                    )
                     openrouter_settings = config["embeddings"]["openrouter"].get(
                         "settings", {}
+                    )
+                    openrouter_batch_size = openrouter_settings.get(
+                        "api_batch_size", 100
                     )
                     openrouter_timeouts = {
                         "connect_timeout": openrouter_settings.get(
@@ -876,11 +788,8 @@ def main() -> int:
                         "read_timeout": openrouter_settings.get("read_timeout", 120.0),
                     }
                     # Get API cost warning threshold from config
-                    api_cost_warning_threshold = (
-                        config.get("embeddings", {})
-                        .get("openrouter", {})
-                        .get("settings", {})
-                        .get("api_cost_warning_threshold", 5000)
+                    api_cost_warning_threshold = openrouter_settings.get(
+                        "api_cost_warning_threshold", 5000
                     )
 
                     # Check if total samples exceed threshold and warn user
@@ -924,34 +833,6 @@ def main() -> int:
 
                     # OpenRouter API doesn't load model locally, so no memory impact
                     model_memory_mb = 0.0
-                elif is_colbert:
-                    # Load ColBERT model using pylate
-                    console.print("   Loading ColBERT model...", style="cyan")
-                    try:
-                        model = pylate_models.ColBERT(
-                            model_name_or_path=model_id,
-                            device=device,
-                            trust_remote_code=True,
-                        )
-                        memory_after_model_mb = get_memory_usage_mb()
-                        model_memory_mb = max(
-                            0.0, memory_after_model_mb - memory_before_mb
-                        )
-                        console.print(
-                            f"   ✓ ColBERT model loaded (memory: [yellow]{model_memory_mb:.1f} MB[/yellow])",
-                            style="cyan",
-                        )
-                    except Exception as e:  # noqa: BLE001 - isolate third-party ColBERT model failures
-                        error_type = type(e).__name__
-                        error_msg = str(e)
-                        console.print(
-                            f"\n⚠️  [red bold]Error loading ColBERT model '{model_id}' ({error_type}):[/red bold]"
-                        )
-                        console.print(f"   [yellow]{error_msg[:500]}[/yellow]")
-                        console.print(
-                            f"\n   [cyan]Skipping model '{model_name}' and continuing with remaining models...[/cyan]\n"
-                        )
-                        continue
                 else:
                     # Check if this is a minishlab model - they don't work with MPS
                     model_device = device
@@ -1012,7 +893,7 @@ def main() -> int:
                             )
                             console.print("\n   To fix this, run:")
                             console.print(
-                                f"   [cyan]rm -rf ~/.cache/huggingface/modules/transformers_modules/{model_id.replace('/', '/')}*[/cyan]"
+                                f"   [cyan]rm -rf ~/.cache/huggingface/modules/transformers_modules/{model_id}*[/cyan]"
                             )
                             console.print(
                                 f"   [cyan]rm -rf ~/.cache/huggingface/hub/models--{model_id.replace('/', '--')}*[/cyan]"
@@ -1059,13 +940,7 @@ def main() -> int:
                                 "   It uses MaxSim scoring and cannot be loaded as a standard SentenceTransformer.\n"
                             )
                             console.print(
-                                "   [bold yellow]To fix this, move the model to the 'embeddings.colbert' section in your config.yaml:[/bold yellow]\n"
-                            )
-                            console.print(
-                                f"   [green]embeddings:\n     colbert:\n       {model_name}: {model_id}[/green]\n"
-                            )
-                            console.print(
-                                "   [dim]ColBERT models will then be loaded via PyLate with proper MaxSim support.[/dim]"
+                                "   [bold yellow]Replace it with a supported dense embedding model in your configuration.[/bold yellow]"
                             )
                         else:
                             console.print(
@@ -1091,15 +966,13 @@ def main() -> int:
 
                 document_texts = [d["text"] for d in documents]
 
-                # Apply passage prefix if configured for this model (not used for ColBERT)
-                if passage_prefix and not is_colbert:
+                if passage_prefix:
                     document_texts = [passage_prefix + text for text in document_texts]
 
                 # Initialize memory tracking variables (may be updated below)
-                total_memory_mb = model_memory_mb if not use_openrouter else 0.0
+                total_memory_mb = model_memory_mb
 
                 # Check if document embeddings exist in cache
-                # ColBERT uses different storage format
                 if cached_document_data is not None:
                     print_loading_cached("document embeddings")
                     document_embeddings, doc_metadata = cached_document_data
@@ -1149,15 +1022,6 @@ def main() -> int:
                                 batch_size=openrouter_batch_size,
                                 **openrouter_timeouts,
                             )
-                        elif is_colbert:
-                            # Use ColBERT model (returns list of 2D arrays)
-                            assert model is not None, "ColBERT model should be loaded"
-                            document_embeddings = model.encode(
-                                document_texts,
-                                batch_size=batch_size,
-                                is_query=False,  # Encoding documents
-                                show_progress_bar=True,
-                            )
                         else:
                             # Use SentenceTransformer
                             assert model is not None, (
@@ -1172,7 +1036,7 @@ def main() -> int:
                                 **passage_encode_kwargs,  # Pass model-specific encode parameters
                             )
                         embedding_dimension = validate_embeddings(
-                            document_embeddings, len(documents), is_colbert=is_colbert
+                            document_embeddings, len(documents)
                         )
                     except Exception as e:  # noqa: BLE001 - isolate backend failures to this model
                         error_type = type(e).__name__
@@ -1220,7 +1084,7 @@ def main() -> int:
                         "peak_memory_mb": total_memory_mb,
                         "created_at": datetime.now(UTC).isoformat(),
                         "batch_size": batch_size,
-                        "is_colbert": is_colbert,
+                        "is_colbert": False,  # Retain the field in dense cache metadata.
                     }
                     # Track pending document embeddings to save after successful completion
                     pending_doc_embeddings = PendingEmbeddingCache(
@@ -1229,9 +1093,9 @@ def main() -> int:
                         metadata=doc_metadata,
                     )
 
-                if cached_query_data is None and not args.force_recompute:
+                if cached_document_data is None and not args.force_recompute:
                     try:
-                        cached_query_data = load_cached_embeddings(
+                        cached_query_data = load_embeddings(
                             query_cache_key,
                             embeddings_dir,
                             expected_count=len(queries),
@@ -1247,289 +1111,6 @@ def main() -> int:
                         BadZipFile,
                     ):
                         pass
-
-                # ColBERT models use direct MaxSim scoring, skip Weaviate indexing
-                if is_colbert:
-                    # For ColBERT, we need to generate query embeddings and use pylate.rank.rerank
-                    query_texts = [q["query"] for q in queries]
-
-                    if cached_query_data is not None:
-                        print_loading_cached("query embeddings")
-                        query_embeddings, query_metadata = cached_query_data
-                        print_loaded_cached("query embeddings", len(query_embeddings))
-                        # Query embeddings loaded from cache, no need to save
-                        pending_query_embeddings = None
-                    else:
-                        print_generating("queries", len(queries))
-
-                        try:
-                            assert model is not None, "ColBERT model should be loaded"
-                            query_embeddings = model.encode(
-                                query_texts,
-                                batch_size=batch_size,
-                                is_query=True,  # Encoding queries
-                                show_progress_bar=True,
-                            )
-                            validate_embeddings(
-                                query_embeddings,
-                                len(queries),
-                                is_colbert=True,
-                                expected_dimension=embedding_dimension,
-                            )
-                        except Exception as e:  # noqa: BLE001 - isolate third-party ColBERT encoding failures
-                            error_type = type(e).__name__
-                            error_msg = str(e)
-                            console.print(
-                                f"\n⚠️  [red bold]Error generating query embeddings for '{model_id}' ({error_type}):[/red bold]"
-                            )
-                            console.print(f"   [dim]{error_msg[:500]}[/dim]")
-                            console.print(
-                                f"\n   [cyan]Skipping model '{model_name}' and continuing with remaining models...[/cyan]\n"
-                            )
-                            continue
-
-                        print_generated_count("query embeddings", len(query_embeddings))
-
-                        # Prepare query metadata for caching (will be saved after all model processing succeeds)
-                        query_metadata = {
-                            "project_id": cache_project_id,
-                            "dataset_id": dataset_id,
-                            "model_name": model_id,
-                            "data_type": "queries",
-                            "num_queries": len(queries),
-                            "created_at": datetime.now(UTC).isoformat(),
-                            "batch_size": batch_size,
-                            "is_colbert": True,
-                        }
-                        # Track pending query embeddings to save after successful completion
-                        pending_query_embeddings = PendingEmbeddingCache(
-                            embeddings=query_embeddings,
-                            cache_key=query_cache_key,
-                            metadata=query_metadata,
-                        )
-
-                    console.print(
-                        "   Creating Weaviate collection for BM25...", style="cyan"
-                    )
-                    collection = resources.create_collection(
-                        f"{model_name}_ColBERT_BM25",
-                        properties=[
-                            Property(name="document_id", data_type=DataType.TEXT),
-                            Property(name="text", data_type=DataType.TEXT),
-                        ],
-                        vectorizer_config=None,
-                    )
-
-                    # Index documents for BM25 (text only)
-                    print_indexing("documents (text only for BM25)", len(documents))
-                    index_weaviate_documents(collection, documents)
-                    print_indexed("documents", len(documents))
-
-                    # Pre-compute all ColBERT MaxSim scores for efficiency
-                    console.print(
-                        "   Computing ColBERT MaxSim scores for all queries...",
-                        style="cyan",
-                    )
-
-                    # Build document IDs list
-                    all_doc_ids = [doc["id"] for doc in documents]
-
-                    # Rerank all documents for each query using MaxSim
-                    # This gives us scores for all doc-query pairs
-                    reranked_results = pylate_rank.rerank(
-                        documents_ids=[all_doc_ids] * len(queries),
-                        queries_embeddings=query_embeddings,
-                        documents_embeddings=[document_embeddings] * len(queries),
-                    )
-
-                    # Convert reranked results to score dictionaries per query
-                    colbert_scores_per_query: list[dict[str, float]] = []
-                    for reranked in reranked_results:
-                        scores = {r["id"]: r["score"] for r in reranked}
-                        colbert_scores_per_query.append(scores)
-
-                    console.print(
-                        f"   ✓ Computed MaxSim scores for [green]{len(queries)}[/green] queries"
-                    )
-
-                    # Run experiments for different alpha values (hybrid search)
-                    for alpha in alpha_values:
-                        # Generate cache key for this specific eval configuration
-                        eval_cache_key = generate_eval_cache_key(
-                            cache_project_id,
-                            model_id,
-                            alpha,
-                            max_k,
-                            model_name,
-                            metric_k_values,
-                            cache_identity=cache_identity,
-                        )
-
-                        # Check if eval results already exist in cache
-                        if not args.force_recompute and eval_results_exist(
-                            eval_cache_key,
-                            evals_dir,
-                            expected_metadata=result_cache_metadata,
-                        ):
-                            print_loading_cached(f"eval results for alpha={alpha}")
-                            cached_result = load_eval_results(eval_cache_key, evals_dir)
-                            cached_result["model_short"] = model_name
-                            all_results.append(cached_result)
-                            continue
-
-                        console.print(
-                            f"   Testing ColBERT hybrid: [yellow]alpha={alpha}, max_k={max_k}[/yellow]"
-                        )
-
-                        # Collect per-query results
-                        all_retrieved_ids = []
-
-                        for i, query_data in enumerate(queries):
-                            query_text = query_data["query"]
-                            relevant_ids = query_data["relevant_ids"]
-
-                            # Get ColBERT scores for this query
-                            colbert_scores = colbert_scores_per_query[i]
-
-                            if alpha == 1.0:
-                                # Pure ColBERT (no BM25 needed)
-                                combined_scores = colbert_scores
-                            elif alpha == 0.0:
-                                # Pure BM25
-                                response = collection.query.bm25(
-                                    query=query_text,
-                                    query_properties=["text"],
-                                    limit=max_k,
-                                    return_metadata=weaviate.classes.query.MetadataQuery(
-                                        score=True
-                                    ),
-                                )
-                                combined_scores = {
-                                    cast(str, obj.properties["document_id"]): (
-                                        obj.metadata.score if obj.metadata else 0.0
-                                    )
-                                    for obj in response.objects
-                                }
-                            else:
-                                # Hybrid: combine ColBERT MaxSim + BM25
-                                # Get BM25 scores from Weaviate
-                                # Use configurable candidate limit to avoid performance issues with large corpora
-                                bm25_candidate_limit = config.get("search", {}).get(
-                                    "bm25_candidate_limit", 1000
-                                )
-                                # If limit is None or exceeds corpus size, use corpus size
-                                if bm25_candidate_limit is None:
-                                    bm25_limit = len(documents)
-                                else:
-                                    bm25_limit = min(
-                                        bm25_candidate_limit, len(documents)
-                                    )
-                                response = collection.query.bm25(
-                                    query=query_text,
-                                    query_properties=["text"],
-                                    limit=bm25_limit,
-                                    return_metadata=weaviate.classes.query.MetadataQuery(
-                                        score=True
-                                    ),
-                                )
-                                bm25_scores = {
-                                    cast(str, obj.properties["document_id"]): (
-                                        obj.metadata.score if obj.metadata else 0.0
-                                    )
-                                    for obj in response.objects
-                                }
-
-                                # Normalize scores to 0-1 range for fair combination
-                                def normalize_scores(
-                                    scores: dict[str, float],
-                                ) -> dict[str, float]:
-                                    if not scores:
-                                        return {}
-                                    max_score = max(scores.values())
-                                    min_score = min(scores.values())
-                                    if max_score == min_score:
-                                        return {k: 1.0 for k in scores}
-                                    return {
-                                        k: (v - min_score) / (max_score - min_score)
-                                        for k, v in scores.items()
-                                    }
-
-                                colbert_norm = normalize_scores(colbert_scores)
-                                bm25_norm = normalize_scores(bm25_scores)
-
-                                # Combine: alpha * semantic + (1 - alpha) * keyword
-                                all_doc_ids_set = set(colbert_norm.keys()) | set(
-                                    bm25_norm.keys()
-                                )
-                                combined_scores = {}
-                                for doc_id in all_doc_ids_set:
-                                    semantic = colbert_norm.get(doc_id, 0.0)
-                                    keyword = bm25_norm.get(doc_id, 0.0)
-                                    combined_scores[doc_id] = (
-                                        alpha * semantic + (1 - alpha) * keyword
-                                    )
-
-                            # Sort by score and get top-k
-                            sorted_docs = sorted(
-                                combined_scores.items(),
-                                key=lambda item: (-item[1], item[0]),
-                            )[:max_k]
-                            retrieved_ids = [doc_id for doc_id, _ in sorted_docs]
-                            all_retrieved_ids.append((retrieved_ids, relevant_ids))
-
-                        # Build result with metrics
-                        result: dict = {
-                            "model": model_id,
-                            "model_short": model_name,
-                            "alpha": alpha,
-                            "avg_embed_time_ms": avg_embed_time_per_doc_ms,
-                            "total_embed_time_ms": total_embed_time_ms,
-                            "num_queries": len(queries),
-                            "num_documents": len(documents),
-                        }
-
-                        # Compute all metrics using helper function
-                        result.update(
-                            compute_metrics(all_retrieved_ids, metric_k_values)
-                        )
-
-                        all_results.append(result)
-
-                        # Save eval results to cache
-                        saved_path = save_eval_results(
-                            result, eval_cache_key, evals_dir
-                        )
-                        print_saved_eval_to_cache(saved_path)
-
-                    # Store memory data for this model
-                    if model_name not in memory_data:
-                        memory_data[model_name] = {
-                            "model_memory_mb": model_memory_mb,
-                            "peak_memory_mb": total_memory_mb,
-                        }
-
-                    # All ColBERT processing succeeded - now save pending embeddings to cache
-                    if pending_doc_embeddings is not None:
-                        saved_path = save_colbert_embeddings(
-                            pending_doc_embeddings.embeddings,
-                            pending_doc_embeddings.cache_key,
-                            embeddings_dir,
-                            pending_doc_embeddings.metadata,
-                        )
-                        print_saved_to_cache(saved_path)
-
-                    if pending_query_embeddings is not None:
-                        saved_path = save_colbert_embeddings(
-                            pending_query_embeddings.embeddings,
-                            pending_query_embeddings.cache_key,
-                            embeddings_dir,
-                            pending_query_embeddings.metadata,
-                        )
-                        print_saved_to_cache(saved_path)
-
-                    resources.delete_collection(collection)
-
-                    continue  # Skip the standard Weaviate flow for ColBERT
 
                 console.print("   Creating Weaviate collection...", style="cyan")
                 collection = resources.create_collection(
@@ -1558,7 +1139,7 @@ def main() -> int:
 
                 if cached_query_data is not None:
                     print_loading_cached("query embeddings")
-                    query_embeddings, query_metadata = cached_query_data
+                    query_embeddings, _ = cached_query_data
                     print_loaded_cached("query embeddings", len(query_embeddings))
                     # Query embeddings loaded from cache, no need to save
                     pending_query_embeddings = None
@@ -1632,33 +1213,11 @@ def main() -> int:
                         metadata=query_metadata,
                     )
 
-                # Get per-metric K values and determine max K for retrieval
-                metric_k_values = get_metric_k_values(config)
-                max_k = get_max_k(metric_k_values)
-
                 # Run experiments for different alpha values
-                for alpha in config["search"]["alpha"]:
-                    # Generate cache key for this specific eval configuration
-                    eval_cache_key = generate_eval_cache_key(
-                        cache_project_id,
-                        model_id,
-                        alpha,
-                        max_k,
-                        model_name,
-                        metric_k_values,
-                        cache_identity=cache_identity,
-                    )
-
-                    # Check if eval results already exist in cache
-                    if not args.force_recompute and eval_results_exist(
-                        eval_cache_key,
-                        evals_dir,
-                        expected_metadata=result_cache_metadata,
-                    ):
+                for alpha, eval_cache_key in eval_runs:
+                    cached_result = cached_results.get(eval_cache_key)
+                    if cached_result is not None:
                         print_loading_cached(f"eval results for alpha={alpha}")
-                        cached_result = load_eval_results(eval_cache_key, evals_dir)
-                        # Ensure model_short matches current config (in case of stale cache)
-                        cached_result["model_short"] = model_name
                         all_results.append(cached_result)
                         continue
 
@@ -1710,6 +1269,8 @@ def main() -> int:
 
                     # Save eval results to cache
                     saved_path = save_eval_results(result, eval_cache_key, evals_dir)
+                    if not args.force_recompute:
+                        cached_results[eval_cache_key] = result
                     print_saved_eval_to_cache(saved_path)
 
                 # Store memory data for this model (only once per model, not per config)

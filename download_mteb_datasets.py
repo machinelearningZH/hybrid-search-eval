@@ -57,49 +57,6 @@ class SampledRetrievalFrames:
     stats: dict[str, int | float | None]
 
 
-def get_id_column(dataset) -> str:
-    """Get the ID column name from a dataset (either '_id' or 'id')."""
-    if "_id" in dataset.column_names:
-        return "_id"
-    elif "id" in dataset.column_names:
-        return "id"
-    else:
-        raise ValueError(f"No ID column found. Available: {dataset.column_names}")
-
-
-def detect_dataset_structure(
-    dataset_name: str,
-) -> tuple[bool, list[str]]:
-    """
-    Detect whether dataset uses language-prefixed configs (e.g., 'de-corpus').
-
-    Returns:
-        Tuple of (is_language_prefixed, available_languages)
-    """
-    try:
-        configs = get_dataset_config_names(dataset_name)
-    except Exception:  # noqa: BLE001 - discovery is intentionally best-effort
-        return False, []
-
-    # Check for standard configs
-    if "corpus" in configs and "queries" in configs:
-        return False, []
-
-    # Check for language-prefixed configs (e.g., 'de-corpus', 'en-corpus')
-    language_prefixes = set()
-    for config in configs:
-        if "-corpus" in config:
-            lang = config.replace("-corpus", "")
-            # Verify this language has all required configs
-            if f"{lang}-queries" in configs and f"{lang}-qrels" in configs:
-                language_prefixes.add(lang)
-
-    if language_prefixes:
-        return True, sorted(language_prefixes)
-
-    return False, []
-
-
 def resolve_dataset_configs(
     config_names: list[str], language: str | None
 ) -> DatasetConfigs:
@@ -621,11 +578,9 @@ def download_mteb_dataset(
         console.print(f"   • Queries: {len(queries_df)}")
         console.print(f"   • Relevance judgments: {len(qrels_df)}")
 
-        # Calculate average relevance judgments per query
-        avg_rels_per_query = (
-            len(qrels_df) / len(queries_df) if len(queries_df) > 0 else 0
+        console.print(
+            f"   • Avg relevance per query: {sampling_stats['judgments_per_query']:.2f}"
         )
-        console.print(f"   • Avg relevance per query: {avg_rels_per_query:.2f}")
         console.print(
             "   • Positive document coverage: "
             f"{float(sampling_stats['positive_document_coverage']):.1%}"

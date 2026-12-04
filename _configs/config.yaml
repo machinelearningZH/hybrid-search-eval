@@ -98,8 +98,6 @@ embeddings:
       query_prompt_name: query
       passage_prompt_name: document
 
-  # ColBERT is temporarily unavailable because PyLate pins vulnerable dependencies.
-
   # openrouter:
   #   models:
   #     # OpenRouter embedding models (require OPENROUTER_API_KEY in .env file)
@@ -127,11 +125,6 @@ search:
   # 0.0 = pure lexical search (BM25)
   # 1.0 = pure semantic vector search
   alpha: [0.25, 0.5, 0.75, 1.0]
-
-  # Maximum candidates for BM25 retrieval in hybrid mode (ColBERT + BM25)
-  # Limits the number of documents retrieved for score normalization to avoid
-  # performance issues with large corpora. Set to null to retrieve all documents.
-  bm25_candidate_limit: 1000
 
   # Per-metric K values
   # Each metric can have its own list of K cutoffs
@@ -174,7 +167,6 @@ query_generation:
   # Ollama settings (used when --provider ollama is specified)
   ollama:
     model: "ministral-3:14b"
-    url: "http://localhost:11434/v1" # Currently unused; pass --ollama-url to the CLI
     max_workers: 1
 
 # Evals cache

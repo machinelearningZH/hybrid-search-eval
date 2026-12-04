@@ -78,25 +78,12 @@ def test_openrouter_rejects_dimension_changes_between_batches(
         )
 
 
-@pytest.mark.parametrize("is_colbert", [False, True])
-def test_embedding_validation_rejects_incomplete_backend_output(
-    is_colbert: bool,
-) -> None:
-    embeddings = [np.ones((2, 3))] if is_colbert else np.ones((1, 3))
+def test_embedding_validation_rejects_incomplete_backend_output() -> None:
     with pytest.raises(ValueError, match="embedding count mismatch"):
-        utils.validate_embeddings(embeddings, 2, is_colbert=is_colbert)
+        utils.validate_embeddings(np.ones((1, 3)), 2)
 
 
-def test_colbert_embedding_validation_accepts_variable_tokens_and_checks_dimensions() -> (
-    None
-):
-    embeddings = [np.ones((2, 3)), np.ones((4, 3))]
-    assert utils.validate_embeddings(embeddings, 2, is_colbert=True) == 3
-    with pytest.raises(ValueError, match="embedding dimension"):
-        utils.validate_embeddings(embeddings, 2, is_colbert=True, expected_dimension=4)
-
-
-@pytest.mark.parametrize("backend", ["openrouter", "huggingface", "colbert"])
+@pytest.mark.parametrize("backend", ["openrouter", "huggingface"])
 @pytest.mark.parametrize("invalid_stage", ["documents", "queries"])
 def test_evaluation_rejects_short_backend_output_before_retrieval_or_cache_writes(
     monkeypatch: pytest.MonkeyPatch,
@@ -115,26 +102,21 @@ def test_evaluation_rejects_short_backend_output_before_retrieval_or_cache_write
     else:
         config["embeddings"][backend] = {"test": "test/model"}
 
-    def encode(texts: list[str], **kwargs: Any) -> Any:
+    def encode(texts: list[str], **kwargs: Any) -> np.ndarray:
         runtime.encoded.append(texts)
         if backend == "openrouter":
             assert kwargs["connect_timeout"] == 2.0
             assert kwargs["read_timeout"] == 7.0
         stage = "documents" if len(runtime.encoded) == 1 else "queries"
         count = 1 if stage == invalid_stage else 2
-        return (
-            [np.ones((2, 3)) for _ in range(count)]
-            if backend == "colbert"
-            else np.ones((count, 3))
-        )
+        return np.ones((count, 3))
 
     def forbidden(*_args: Any, **_kwargs: Any) -> None:
         pytest.fail("invalid embeddings reached retrieval or cache writes")
 
     runtime.model.encode = encode
     runtime.collection.query.hybrid = forbidden
-    runtime.rank.rerank = forbidden
-    for name in ("save_embeddings", "save_colbert_embeddings", "save_eval_results"):
+    for name in ("save_embeddings", "save_eval_results"):
         monkeypatch.setattr(generate_evals, name, forbidden)
     generate_evals.main()
 

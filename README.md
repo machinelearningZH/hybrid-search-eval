@@ -38,9 +38,9 @@ dependency cooldown.
 Tornado 6.6.1 also has a fixed-date exception for its security fix. Other packages
 retain the cooldown. Model selection remains in `_configs/config.yaml`.
 
-ColBERT support and the optional PyLate profile are temporarily unavailable
-because PyLate pins vulnerable dependencies. Remove `embeddings.colbert` from
-existing configurations. Support can return when upstream allows patched versions.
+The evaluation CLI rejects configured ColBERT models because PyLate pins
+vulnerable dependencies. Remove `embeddings.colbert` from existing
+configurations to run the supported embedding backends.
 
 The [Makefile](Makefile) provides shortcuts; run `make help` for all commands:
 
@@ -141,8 +141,7 @@ uv run generate_queries.py my_documents.csv --provider ollama --model llama3.2:l
 ```
 
 `--max-workers` and `--model` override provider-specific configuration values.
-For Ollama, `--ollama-url` sets the endpoint; the current CLI does not read
-`query_generation.ollama.url` from YAML.
+Use `--ollama-url` to override the Ollama endpoint (`http://localhost:11434/v1`).
 
 To generate a new query/qrels set from an existing MTEB corpus, use:
 
@@ -226,8 +225,6 @@ evidence, and manual model runtime checks.
   `embeddings.openrouter.settings.connect_timeout` and `read_timeout` set positive,
   finite timeouts in seconds (defaults: 10 and 120). Invalid or incomplete
   embedding responses fail that model's evaluation.
-- ColBERT configurations are temporarily rejected until PyLate supports patched
-  dependencies.
 
 > [!IMPORTANT]
 > Document text is truncated using `cl100k_base` to `model.max_document_tokens`
@@ -239,9 +236,9 @@ Lexical retrieval searches only `text`; document IDs do not participate in BM25
 matching.
 
 > [!CAUTION]
-> Local Sentence Transformers and ColBERT models use `trust_remote_code=True` to
-> support custom architectures. Evaluate the trustworthiness of every model
-> repository before using it.
+> Local Sentence Transformers models use `trust_remote_code=True` to support
+> custom architectures. Evaluate the trustworthiness of every model repository
+> before using it.
 
 ## Outputs and interpretation
 
@@ -277,17 +274,13 @@ rankings. In particular:
 - MRR and Hit Rate use binary relevance and do not measure recall or graded
   relevance. Preserve per-query results and assess uncertainty before relying on
   small differences.
-- ColBERT MaxSim is computed exhaustively across the corpus, without a candidate
-  retrieval stage. This does not measure production retrieval throughput. Its
-  min-max score fusion differs from Weaviate hybrid fusion at the same alpha;
-  `search.bm25_candidate_limit` affects only the ColBERT mixed-alpha path. Each
-  score set is normalized separately; constant scores become 1, and missing
-  candidates contribute 0. Equal combined scores use ascending document ID order.
 - Cache identities include ordered dataset IDs/text, preprocessing settings, and
-  backend identity; result caches also include relevance judgments and retrieval
-  settings. Older or incompatible caches are recomputed without deleting their
-  files. Unpinned upstream model revisions can still change behind the same model
-  ID; use `--force-recompute` after such changes and compare matching environments.
+  backend identity. Result caches also include relevance judgments and retrieval
+  settings. The former ColBERT setting `search.bm25_candidate_limit` is read only
+  to preserve existing result-cache keys. Older or incompatible caches are
+  recomputed without deleting their files. Unpinned upstream model revisions can
+  still change behind the same model ID. Use `--force-recompute` after such
+  changes and compare matching environments.
 - Query generation saves final Parquet files but not raw responses, provider
   revisions, or generation parameters. Preserve those separately when
   auditability matters. Incomplete output is identified in

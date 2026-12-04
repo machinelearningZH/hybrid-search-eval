@@ -16,8 +16,10 @@
 - New embedding-cache metadata writes use UTC offsets; existing cache metadata
   is not migrated. Result filenames retain local-time names using an aware
   datetime.
-- ColBERT configurations now return status 1 before data loading or cache checks.
-  The backend code and contract tests remain for restoration after upstream fixes.
+- ColBERT configurations return status 1 before data loading or cache checks.
+  The retired backend and its contract tests are available in Git at `b014033`
+  for restoration when upstream supports patched dependencies. Existing result
+  cache keys still include the former `search.bm25_candidate_limit` setting.
 - Snowflake Arctic Embed v2's custom GTE code calls `get_extended_attention_mask`,
   removed in Transformers 5. Restore the bidirectional encoder mask helper on
   the loaded instance only when missing. Non-persistent position IDs and rotary

@@ -14,22 +14,17 @@ from _core.utils import (
     calculate_hit,
     calculate_pareto_flags,
     calculate_reciprocal_rank,
-    colbert_embeddings_exist,
     create_html_dashboard,
     create_tradeoff_visualization,
-    embeddings_exist,
-    eval_results_exist,
     generate_cache_key,
     generate_eval_cache_key,
     get_openrouter_embeddings,
-    load_colbert_embeddings,
     load_embeddings,
     load_eval_results,
     load_mteb_retrieval_data_from_dir,
     parse_model_configs,
     repair_snowflake_attention_mask,
     repair_snowflake_buffers,
-    save_colbert_embeddings,
     save_embeddings,
     save_eval_results,
     select_pareto_quality_metric,
@@ -87,7 +82,6 @@ def test_parse_model_configs_preserves_provider_behavior_and_unique_names() -> N
                     "passage_prompt_name": "search_document",
                 }
             },
-            "colbert": {"shared": "answerdotai/answerai-colbert-small-v1"},
             "openrouter": {
                 "models": {
                     "shared": "openai/text-embedding-3-small",
@@ -101,13 +95,10 @@ def test_parse_model_configs_preserves_provider_behavior_and_unique_names() -> N
 
     assert [model["model_name"] for model in model_configs] == [
         "shared_hf",
-        "shared_colbert",
         "shared_or",
         "remote",
     ]
-    assert [
-        (model["is_openrouter"], model["is_colbert"]) for model in model_configs
-    ] == [(False, False), (False, True), (True, False), (True, False)]
+    assert [model["is_openrouter"] for model in model_configs] == [False, True, True]
     assert model_configs[0]["cache_identity"] == {
         "query_prefix": "query: ",
         "query_encode_kwargs": {"prompt_name": "search_query"},
@@ -237,7 +228,6 @@ def test_mteb_data_builds_string_keyed_views_and_filters_negative_qrels() -> Non
     assert data.get_queries_list() == [
         {"id": "1", "query": "find alpha", "relevant_ids": ["10"]}
     ]
-    assert (data.num_documents, data.num_queries, data.num_qrels) == (2, 1, 2)
 
 
 def test_mteb_data_defaults_missing_relevance_scores() -> None:
@@ -450,23 +440,8 @@ def test_embedding_cache_round_trips_array_and_metadata(tmp_path: Path) -> None:
 
     loaded_embeddings, loaded_metadata = load_embeddings("cache", tmp_path)
     assert saved_path == tmp_path / "cache.npy"
-    assert embeddings_exist("cache", tmp_path)
     np.testing.assert_array_equal(loaded_embeddings, embeddings)
     assert loaded_metadata == metadata
-
-
-def test_colbert_cache_round_trips_variable_length_arrays(tmp_path: Path) -> None:
-    embeddings = [
-        np.ones((2, 3), dtype=np.float32),
-        np.zeros((4, 3), dtype=np.float32),
-    ]
-
-    save_colbert_embeddings(embeddings, "cache", tmp_path, {"model": "colbert"})
-
-    loaded, metadata = load_colbert_embeddings("cache", tmp_path)
-    assert colbert_embeddings_exist("cache", tmp_path)
-    assert [array.shape for array in loaded] == [(2, 3), (4, 3)]
-    assert metadata == {"model": "colbert", "is_colbert": True}
 
 
 def test_eval_cache_round_trips_results(tmp_path: Path) -> None:
@@ -474,7 +449,6 @@ def test_eval_cache_round_trips_results(tmp_path: Path) -> None:
 
     save_eval_results(results, "cache", tmp_path)
 
-    assert eval_results_exist("cache", tmp_path)
     assert load_eval_results("cache", tmp_path) == results
 
 

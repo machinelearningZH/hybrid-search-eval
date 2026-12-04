@@ -6,7 +6,6 @@ from html import escape
 from pathlib import Path
 from types import MethodType
 from typing import Any
-from zipfile import BadZipFile
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -15,14 +14,10 @@ import requests
 import seaborn as sns
 import tiktoken
 import yaml
-from dotenv import load_dotenv
 from rich.console import Console
 
 console = Console()
 _CACHE_VERSION = 2
-
-# Load environment variables
-load_dotenv()
 
 
 # Console print helpers for standardized output
@@ -268,9 +263,6 @@ def validate_config(
             has_huggingface = "huggingface" in embeddings and isinstance(
                 embeddings["huggingface"], dict
             )
-            has_colbert = "colbert" in embeddings and isinstance(
-                embeddings["colbert"], dict
-            )
             has_openrouter = (
                 "openrouter" in embeddings
                 and isinstance(embeddings["openrouter"], dict)
@@ -278,10 +270,22 @@ def validate_config(
                 and isinstance(embeddings["openrouter"]["models"], dict)
             )
 
-            if not has_huggingface and not has_colbert and not has_openrouter:
+            if "colbert" in embeddings:
+                colbert = embeddings["colbert"]
+                if not isinstance(colbert, dict):
+                    errors.append(
+                        f"❌ 'embeddings.colbert' must be a dictionary, got {type(colbert).__name__}"
+                    )
+                elif colbert:
+                    errors.append(
+                        "ColBERT is temporarily unavailable because PyLate pins vulnerable dependencies. "
+                        "Remove embeddings.colbert from the configuration and use Hugging Face or "
+                        "OpenRouter embedding models."
+                    )
+            elif not has_huggingface and not has_openrouter:
                 errors.append(
                     "❌ No embedding models configured\n"
-                    "   💡 Add models under 'embeddings.huggingface', 'embeddings.colbert', or 'embeddings.openrouter.models'"
+                    "   💡 Add models under 'embeddings.huggingface' or 'embeddings.openrouter.models'"
                 )
 
             # Validate HuggingFace models if present
@@ -335,33 +339,6 @@ def validate_config(
                         else:
                             errors.append(
                                 f"❌ HuggingFace model '{model_name}' must be a string or dict, got {type(model_config).__name__}"
-                            )
-
-            # Validate ColBERT models if present
-            if "colbert" in embeddings:
-                colbert = embeddings["colbert"]
-                if not isinstance(colbert, dict):
-                    errors.append(
-                        f"❌ 'embeddings.colbert' must be a dictionary, got {type(colbert).__name__}"
-                    )
-                elif len(colbert) == 0:
-                    pass  # Empty is ok if other model sources have models
-                else:
-                    # Validate each ColBERT model config
-                    for model_name, model_config in colbert.items():
-                        if isinstance(model_config, str):
-                            # Simple string format is valid
-                            pass
-                        elif isinstance(model_config, dict):
-                            # Dict format must have 'model' key
-                            if "model" not in model_config:
-                                errors.append(
-                                    f"❌ ColBERT model '{model_name}' is a dict but missing required 'model' field\n"
-                                    f"   💡 Add 'model: org/model-id' or use simple format: '{model_name}: org/model-id'"
-                                )
-                        else:
-                            errors.append(
-                                f"❌ ColBERT model '{model_name}' must be a string or dict, got {type(model_config).__name__}"
                             )
 
             # Validate OpenRouter models if present
@@ -946,21 +923,6 @@ class MTEBRetrievalData:
             )
         return queries
 
-    @property
-    def num_documents(self) -> int:
-        """Return number of documents in corpus."""
-        return len(self.corpus)
-
-    @property
-    def num_queries(self) -> int:
-        """Return number of queries."""
-        return len(self.queries)
-
-    @property
-    def num_qrels(self) -> int:
-        """Return number of relevance judgments."""
-        return len(self.qrels)
-
 
 def load_mteb_retrieval_data(
     corpus_path: str,
@@ -1017,14 +979,12 @@ def validate_embeddings(
     embeddings: Any,
     expected_count: int,
     *,
-    is_colbert: bool = False,
     expected_dimension: int | None = None,
 ) -> int:
     """Validate input alignment and finite numeric vectors; return vector dimension.
 
-    Dense embeddings must be a matrix; ColBERT inputs contain one token matrix
-    per input. All vectors must share a dimension, including an expected dimension
-    supplied by the corresponding document/query embeddings.
+    The embedding matrix must match the dimension supplied by the corresponding
+    document or query embeddings when one is given.
 
     Raises:
         ValueError: If counts, dimensions, dtypes, or values are incompatible.
@@ -1033,28 +993,20 @@ def validate_embeddings(
         raise ValueError(
             f"embedding count mismatch: expected {expected_count}, got {len(embeddings)}"
         )
-    arrays = embeddings if is_colbert else [embeddings]
-    dimension = expected_dimension
-    for values in arrays:
-        try:
-            array = np.asarray(values)
-        except (TypeError, ValueError) as error:
-            raise ValueError("embeddings must contain numeric matrices") from error
-        if (
-            array.ndim != 2
-            or array.shape[1] == 0
-            or (is_colbert and array.shape[0] == 0)
-        ):
-            raise ValueError("embeddings must be nonempty two-dimensional matrices")
-        if array.dtype.kind not in "iuf" or not np.isfinite(array).all():
-            raise ValueError("embeddings must contain finite numeric values")
-        if dimension is None:
-            dimension = array.shape[1]
-        elif array.shape[1] != dimension:
-            raise ValueError(
-                f"embedding dimension mismatch: expected {dimension}, got {array.shape[1]}"
-            )
-    return dimension if dimension is not None else 0
+    try:
+        array = np.asarray(embeddings)
+    except (TypeError, ValueError) as error:
+        raise ValueError("embeddings must contain numeric matrices") from error
+    if array.ndim != 2 or array.shape[1] == 0:
+        raise ValueError("embeddings must be nonempty two-dimensional matrices")
+    if array.dtype.kind not in "iuf" or not np.isfinite(array).all():
+        raise ValueError("embeddings must contain finite numeric values")
+    dimension = array.shape[1]
+    if expected_dimension is not None and dimension != expected_dimension:
+        raise ValueError(
+            f"embedding dimension mismatch: expected {expected_dimension}, got {dimension}"
+        )
+    return dimension
 
 
 def get_openrouter_embeddings(
@@ -1148,12 +1100,12 @@ def get_openrouter_embeddings(
 def parse_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
     """Parse provider-specific embedding configuration.
 
-    Converts the nested embeddings.huggingface, embeddings.colbert, and
+    Converts the nested embeddings.huggingface and
     embeddings.openrouter dictionaries into a flat list of model configurations
     with their parameters.
 
     Handles duplicate model names across providers by appending suffixes
-    (_hf, _colbert, or _or) to disambiguate them.
+    (_hf or _or) to disambiguate them.
 
     Args:
         config: The full configuration dictionary
@@ -1170,14 +1122,12 @@ def parse_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
         - passage_cache_identity: Passage preprocessing/encoding options for cache keys
         - cache_identity: Combined query and passage identity for eval cache keys
         - is_openrouter: Boolean indicating if this is an OpenRouter model
-        - is_colbert: Boolean indicating if this is a ColBERT late-interaction model
     """
     model_configs = []
     embeddings_config = config.get("embeddings", {})
 
     # Collect all model names first to detect duplicates
     hf_models = embeddings_config.get("huggingface", {})
-    colbert_models = embeddings_config.get("colbert", {})
     openrouter_config = embeddings_config.get("openrouter", {})
     openrouter_models = openrouter_config.get("models", {})
 
@@ -1196,37 +1146,7 @@ def parse_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
         )
         return None
 
-    hf_names = set(hf_models.keys()) if hf_models else set()
-    colbert_names = set(colbert_models.keys()) if colbert_models else set()
-    or_names = set(openrouter_models.keys()) if openrouter_models else set()
-
-    # Check if any HuggingFace models appear to be ColBERT models
-    for model_name, model_spec in hf_models.items():
-        model_id = get_model_id(model_name, model_spec, "Hugging Face")
-        if model_id and "colbert" in model_id.lower():
-            console.print(
-                "\n⚠️  [bold yellow]WARNING: Potential ColBERT model in wrong section![/bold yellow]"
-            )
-            console.print(
-                f"   Model [cyan]'{model_name}'[/cyan] ([dim]{model_id}[/dim]) appears to be a ColBERT model."
-            )
-            console.print(
-                "   ColBERT models use late-interaction (MaxSim) scoring and must be loaded via PyLate."
-            )
-            console.print(
-                "   \n   [bold]Please move this model to the 'embeddings.colbert' section in your config:[/bold]"
-            )
-            console.print(
-                f"   [green]embeddings:\n     colbert:\n       {model_name}: {model_id}[/green]\n"
-            )
-            console.print(
-                "   [dim]If loaded under 'huggingface', it will fail with: 'MaxSim' is not a valid SimilarityFunction[/dim]\n"
-            )
-
-    # Find names that appear in multiple providers
-    duplicate_names = (
-        (hf_names & colbert_names) | (hf_names & or_names) | (colbert_names & or_names)
-    )
+    duplicate_names = hf_models.keys() & openrouter_models.keys()
 
     if duplicate_names:
         console.print(
@@ -1239,6 +1159,11 @@ def parse_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
         model_id = get_model_id(model_name, model_spec, "Hugging Face")
         if model_id is None:
             continue
+        if "colbert" in model_id.lower():
+            console.print(
+                f"⚠️  [yellow]Model '{model_name}' ({model_id}) appears to use ColBERT, "
+                "which is currently unavailable.[/yellow]"
+            )
         options = {} if isinstance(model_spec, str) else model_spec
         use_query_prefix = options.get("use_query_prefix", False)
         use_passage_prefix = options.get("use_passage_prefix", False)
@@ -1296,34 +1221,6 @@ def parse_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
                 "passage_cache_identity": passage_cache_identity,
                 "cache_identity": cache_identity,
                 "is_openrouter": False,
-                "is_colbert": False,
-            }
-        )
-
-    # Parse ColBERT models
-    for model_name, model_spec in colbert_models.items():
-        model_id = get_model_id(model_name, model_spec, "ColBERT")
-        if model_id is None:
-            continue
-
-        # Disambiguate display name if it appears in multiple providers
-        display_name = (
-            f"{model_name}_colbert" if model_name in duplicate_names else model_name
-        )
-
-        model_configs.append(
-            {
-                "model_id": model_id,
-                "model_name": display_name,
-                "query_prefix": "",
-                "passage_prefix": "",
-                "query_encode_kwargs": {},
-                "passage_encode_kwargs": {},
-                "query_cache_identity": {},
-                "passage_cache_identity": {},
-                "cache_identity": {},
-                "is_openrouter": False,
-                "is_colbert": True,
             }
         )
 
@@ -1349,7 +1246,6 @@ def parse_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
                 "passage_cache_identity": {},
                 "cache_identity": {},
                 "is_openrouter": True,
-                "is_colbert": False,
             }
         )
 
@@ -1596,159 +1492,6 @@ def load_embeddings(
     return embeddings, metadata
 
 
-def embeddings_exist(
-    cache_key: str,
-    embeddings_dir: Path,
-    *,
-    expected_count: int | None = None,
-    expected_metadata: dict[str, Any] | None = None,
-    expected_dimension: int | None = None,
-) -> bool:
-    """Check whether a valid, compatible dense embedding cache exists.
-
-    Args:
-        cache_key: Unique identifier for this embedding set
-        embeddings_dir: Directory where embeddings are stored
-        expected_count: Required input count, if supplied
-        expected_metadata: Metadata fields that must match the current run
-        expected_dimension: Required vector dimension, if supplied
-
-    Returns:
-        True if embeddings exist, False otherwise
-    """
-    try:
-        load_embeddings(
-            cache_key,
-            embeddings_dir,
-            expected_count=expected_count,
-            expected_metadata=expected_metadata,
-            expected_dimension=expected_dimension,
-        )
-    except (OSError, ValueError, TypeError, KeyError, EOFError, BadZipFile):
-        return False
-    return True
-
-
-def save_colbert_embeddings(
-    embeddings: list[np.ndarray],
-    cache_key: str,
-    embeddings_dir: Path,
-    metadata: dict[str, Any] | None = None,
-) -> Path:
-    """Save ColBERT multi-vector embeddings to disk with metadata.
-
-    Store each variable-length 2D embedding as a separate named array in a
-    compressed NPZ archive, together with the array count.
-
-    Args:
-        embeddings: List of 2D arrays, each of shape (num_tokens, embedding_dim)
-        cache_key: Unique identifier for this embedding set
-        embeddings_dir: Directory to save embeddings
-        metadata: Optional metadata to save alongside embeddings
-
-    Returns:
-        Path to the saved embeddings file
-    """
-    embeddings_dir.mkdir(exist_ok=True, parents=True)
-
-    # Separate named arrays preserve variable token counts.
-    embeddings_file = embeddings_dir / f"{cache_key}_colbert.npz"
-    np.savez_compressed(
-        embeddings_file,
-        **{f"emb_{i}": emb for i, emb in enumerate(embeddings)},
-        _count=np.array([len(embeddings)]),
-    )
-
-    metadata_file = embeddings_dir / f"{cache_key}_colbert.json"
-    _save_cache_payload(
-        metadata_file, cache_key, {**(metadata or {}), "is_colbert": True}
-    )
-
-    return embeddings_file
-
-
-def load_colbert_embeddings(
-    cache_key: str,
-    embeddings_dir: Path,
-    *,
-    expected_count: int | None = None,
-    expected_metadata: dict[str, Any] | None = None,
-    expected_dimension: int | None = None,
-) -> tuple[list[np.ndarray], dict[str, Any]]:
-    """Load ColBERT multi-vector embeddings and metadata from disk.
-
-    Args:
-        cache_key: Unique identifier for this embedding set
-        embeddings_dir: Directory where embeddings are stored
-        expected_count: Required input count, if supplied
-        expected_metadata: Metadata fields that must match the current run
-        expected_dimension: Required vector dimension, if supplied
-
-    Returns:
-        Tuple of (list of embedding arrays, metadata dict)
-    """
-    embeddings_file = embeddings_dir / f"{cache_key}_colbert.npz"
-    metadata_file = embeddings_dir / f"{cache_key}_colbert.json"
-
-    if not embeddings_file.exists():
-        raise FileNotFoundError(f"ColBERT embeddings file not found: {embeddings_file}")
-
-    with np.load(embeddings_file, allow_pickle=False) as archive:
-        count_array = archive["_count"]
-        if (
-            count_array.shape != (1,)
-            or count_array.dtype.kind not in "iu"
-            or count_array[0] < 0
-            or int(count_array[0]) != len(archive.files) - 1
-        ):
-            raise ValueError("Invalid ColBERT embedding archive count")
-        count = int(count_array[0])
-        embeddings = [archive[f"emb_{i}"] for i in range(count)]
-    validate_embeddings(
-        embeddings,
-        count if expected_count is None else expected_count,
-        is_colbert=True,
-        expected_dimension=expected_dimension,
-    )
-    metadata = _load_cache_payload(metadata_file, cache_key)
-    _validate_cache_metadata(metadata, expected_metadata)
-
-    return embeddings, metadata
-
-
-def colbert_embeddings_exist(
-    cache_key: str,
-    embeddings_dir: Path,
-    *,
-    expected_count: int | None = None,
-    expected_metadata: dict[str, Any] | None = None,
-    expected_dimension: int | None = None,
-) -> bool:
-    """Check whether a valid, compatible ColBERT embedding cache exists.
-
-    Args:
-        cache_key: Unique identifier for this embedding set
-        embeddings_dir: Directory where embeddings are stored
-        expected_count: Required input count, if supplied
-        expected_metadata: Metadata fields that must match the current run
-        expected_dimension: Required vector dimension, if supplied
-
-    Returns:
-        True if ColBERT embeddings exist, False otherwise
-    """
-    try:
-        load_colbert_embeddings(
-            cache_key,
-            embeddings_dir,
-            expected_count=expected_count,
-            expected_metadata=expected_metadata,
-            expected_dimension=expected_dimension,
-        )
-    except (OSError, ValueError, TypeError, KeyError, EOFError, BadZipFile):
-        return False
-    return True
-
-
 def generate_eval_cache_key(
     project_id: str,
     model_id: str,
@@ -1821,45 +1564,22 @@ def save_eval_results(
 
 def load_eval_results(
     cache_key: str, evals_dir: Path, *, expected_metadata: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Load evaluation results from disk.
+) -> dict[str, Any] | None:
+    """Load compatible evaluation results from disk, or return None on a cache miss.
 
     Args:
         cache_key: Unique identifier for this eval set
         evals_dir: Directory where eval results are stored
         expected_metadata: Result fields that must match the current run
 
-    Returns:
-        Dictionary containing the evaluation results
     """
     results_file = evals_dir / f"{cache_key}.json"
-
-    if not results_file.exists():
-        raise FileNotFoundError(f"Eval results file not found: {results_file}")
-
-    results = _load_cache_payload(results_file, cache_key)
-    _validate_cache_metadata(results, expected_metadata)
-    return results
-
-
-def eval_results_exist(
-    cache_key: str, evals_dir: Path, *, expected_metadata: dict[str, Any] | None = None
-) -> bool:
-    """Check whether a valid, compatible evaluation result cache exists.
-
-    Args:
-        cache_key: Unique identifier for this eval set
-        evals_dir: Directory where eval results are stored
-        expected_metadata: Result fields that must match the current run
-
-    Returns:
-        True if eval results exist, False otherwise
-    """
     try:
-        load_eval_results(cache_key, evals_dir, expected_metadata=expected_metadata)
+        results = _load_cache_payload(results_file, cache_key)
+        _validate_cache_metadata(results, expected_metadata)
     except (OSError, ValueError, TypeError):
-        return False
-    return True
+        return None
+    return results
 
 
 def calculate_reciprocal_rank(
@@ -2438,17 +2158,13 @@ def create_tradeoff_visualization(
                 [500] * len(df_with_memory), index=df_with_memory.index
             )
 
-        # Collect points for Pareto calculation
         for idx, row in df_with_memory.iterrows():
             all_points.append(
                 {
-                    "idx": idx,
                     "quality": row[quality_metric],
                     "latency": row["avg_embed_time_ms"],
-                    "memory": row["memory_mb"],
                     "model_short": row["model_short"],
                     "alpha": row["alpha"],
-                    "is_bm25": False,
                     "is_api": False,
                     "is_pareto": bool(row["is_pareto"]),
                     "size": bubble_sizes.loc[idx],
@@ -2462,28 +2178,18 @@ def create_tradeoff_visualization(
     for _, row in df_no_memory.iterrows():
         all_points.append(
             {
-                "idx": None,
                 "quality": row[quality_metric],
                 "latency": row["avg_embed_time_ms"],
-                "memory": None,
                 "model_short": row["model_short"],
                 "alpha": row["alpha"],
-                "is_bm25": False,
                 "is_api": True,
                 "is_pareto": bool(row["is_pareto"]),
                 "size": 300,
             }
         )
 
-    if not all_points:
-        console.print(
-            "\n   ⚠️  [yellow]No models with data for tradeoff visualization[/yellow]",
-            style="dim",
-        )
-        return
-
     # Plot models without memory measurements as colored squares.
-    api_points = [p for p in all_points if p.get("is_api", False)]
+    api_points = [p for p in all_points if p["is_api"]]
     for point in api_points:
         ax.scatter(
             point["latency"],
@@ -2498,10 +2204,7 @@ def create_tradeoff_visualization(
         )
 
     # Plot local embedding model points with memory data (bubbles)
-    # Non-BM25, non-API models (have memory data)
-    local_points = [
-        p for p in all_points if not p["is_bm25"] and not p.get("is_api", False)
-    ]
+    local_points = [p for p in all_points if not p["is_api"]]
 
     # Non-Pareto local embedding points
     for point in [p for p in local_points if not p["is_pareto"]]:
@@ -2585,7 +2288,7 @@ def create_tradeoff_visualization(
     legend_elements = []
 
     # Determine which models have no comparable memory measurement.
-    api_model_names = {p["model_short"] for p in all_points if p.get("is_api", False)}
+    api_model_names = {p["model_short"] for p in api_points}
 
     # Add model color legend (only models present in the plot)
     unique_models_in_plot = list(dict.fromkeys([p["model_short"] for p in all_points]))
@@ -2769,16 +2472,12 @@ def create_html_dashboard(
             "avg_embed_time_ms": None
             if row["model"] == "BM25"
             else row["avg_embed_time_ms"],
-            "total_embed_time_ms": row["total_embed_time_ms"],
-            "num_queries": row["num_queries"],
-            "num_documents": row["num_documents"],
             "memory_mb": None if pd.isna(row["memory_mb"]) else row["memory_mb"],
             "is_pareto": pareto_flags[idx],
-            "pareto_quality_metric": quality_metric,
         }
         # Add all metric columns (handle NaN values from missing columns)
         for col in metric_cols:
-            val = row.get(col) if col in row.index else None
+            val = row[col]
             # Convert NaN to None for proper JSON serialization
             if pd.isna(val):
                 val = None
@@ -2787,8 +2486,8 @@ def create_html_dashboard(
 
     # Get project info
     project_id = config.get("project_id", "Evaluation")
-    num_docs = df["num_documents"].iloc[0] if len(df) > 0 else 0
-    num_queries = df["num_queries"].iloc[0] if len(df) > 0 else 0
+    num_docs = df["num_documents"].iloc[0]
+    num_queries = df["num_queries"].iloc[0]
 
     # Helper function to generate metric column headers
     def _generate_metric_headers(cols: list[str]) -> str:

@@ -56,10 +56,8 @@ def evaluation_runtime(
     searched: list[dict[str, Any]] = []
     closed: list[bool] = []
 
-    def encode(texts: list[str], **_kwargs: Any) -> Any:
+    def encode(texts: list[str], **_kwargs: Any) -> np.ndarray:
         encoded.append(texts)
-        if config["embeddings"].get("colbert"):
-            return [np.ones((2, 3)) for _text in texts]
         return np.ones((len(texts), 3))
 
     def search(**kwargs: Any) -> SimpleNamespace:
@@ -76,12 +74,6 @@ def evaluation_runtime(
         delete=lambda _name: None,
     )
     client = SimpleNamespace(collections=collections, close=lambda: closed.append(True))
-    rank = SimpleNamespace(
-        rerank=lambda **kwargs: [
-            [{"id": "d1", "score": 1.0}, {"id": "d2", "score": 0.0}]
-            for _query in kwargs["queries_embeddings"]
-        ]
-    )
     monkeypatch.setattr(sys, "argv", ["generate_evals.py"])
     monkeypatch.setattr(generate_evals, "register_cleanup_handlers", lambda: None)
     monkeypatch.setattr(generate_evals, "version", lambda _package: "test-version")
@@ -100,11 +92,6 @@ def evaluation_runtime(
     monkeypatch.setattr(
         generate_evals, "SentenceTransformer", lambda *_args, **_kwargs: model
     )
-    monkeypatch.setattr(
-        generate_evals,
-        "load_pylate",
-        lambda: (SimpleNamespace(ColBERT=lambda **_kwargs: model), rank),
-    )
     monkeypatch.setattr(generate_evals, "index_weaviate_documents", lambda *_args: None)
     for name in (
         "create_results_visualization",
@@ -119,7 +106,6 @@ def evaluation_runtime(
         encoded=encoded,
         searched=searched,
         model=model,
-        rank=rank,
         collection=collection,
         client=client,
         closed=closed,

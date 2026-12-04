@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -65,31 +66,23 @@ def test_dataset_cache_identity_canonicalizes_qrels_order() -> None:
     ) == utils.generate_dataset_cache_identity(reordered, 512, None)
 
 
-def test_colbert_cache_rejects_object_arrays_without_pickle(tmp_path: Path) -> None:
-    np.savez(
-        tmp_path / "unsafe_colbert.npz",
-        _count=np.array([1]),
-        emb_0=np.array([["benign"]], dtype=object),
-    )
+def test_embedding_cache_rejects_object_arrays_without_pickle(tmp_path: Path) -> None:
+    np.save(tmp_path / "unsafe.npy", np.array([["benign"]], dtype=object))
 
-    with pytest.raises(ValueError, match="Object arrays|numeric"):
-        utils.load_colbert_embeddings("unsafe", tmp_path)
+    with pytest.raises(ValueError, match="Object arrays.*allow_pickle=False"):
+        utils.load_embeddings("unsafe", tmp_path)
 
 
-@pytest.mark.parametrize("colbert", [False, True])
-def test_embedding_cache_probe_rejects_wrong_count_and_metadata(
-    tmp_path: Path, colbert: bool
-) -> None:
-    save = utils.save_colbert_embeddings if colbert else utils.save_embeddings
-    exists = utils.colbert_embeddings_exist if colbert else utils.embeddings_exist
-    arrays = [np.ones((2, 3))] if colbert else np.ones((1, 3))
-    save(arrays, "cache", tmp_path, {"num_documents": 1})
+def test_embedding_cache_rejects_wrong_count_and_metadata(tmp_path: Path) -> None:
+    utils.save_embeddings(np.ones((1, 3)), "cache", tmp_path, {"num_documents": 1})
 
-    assert exists(
+    utils.load_embeddings(
         "cache", tmp_path, expected_count=1, expected_metadata={"num_documents": 1}
     )
-    assert not exists("cache", tmp_path, expected_count=2)
-    assert not exists("cache", tmp_path, expected_metadata={"num_documents": 2})
+    with pytest.raises(ValueError, match="embedding count mismatch"):
+        utils.load_embeddings("cache", tmp_path, expected_count=2)
+    with pytest.raises(ValueError, match="Cache metadata does not match"):
+        utils.load_embeddings("cache", tmp_path, expected_metadata={"num_documents": 2})
 
 
 def test_eval_cache_rejects_renamed_and_legacy_payloads(tmp_path: Path) -> None:
@@ -98,29 +91,56 @@ def test_eval_cache_rejects_renamed_and_legacy_payloads(tmp_path: Path) -> None:
     (tmp_path / "renamed.json").write_bytes((tmp_path / "original.json").read_bytes())
     (tmp_path / "legacy.json").write_text(json.dumps(result))
 
-    assert not utils.eval_results_exist("renamed", tmp_path)
-    assert not utils.eval_results_exist("legacy", tmp_path)
-    assert not utils.eval_results_exist(
-        "original", tmp_path, expected_metadata={"num_queries": 3}
+    assert utils.load_eval_results("renamed", tmp_path) is None
+    assert utils.load_eval_results("legacy", tmp_path) is None
+    assert utils.load_eval_results("missing", tmp_path) is None
+    assert (
+        utils.load_eval_results(
+            "original", tmp_path, expected_metadata={"num_queries": 3}
+        )
+        is None
     )
 
 
-def test_colbert_cache_probe_treats_corrupt_archive_as_miss(tmp_path: Path) -> None:
-    (tmp_path / "broken_colbert.npz").write_bytes(b"PK\x03\x04broken archive")
+def test_warm_evaluation_reads_each_result_once_and_skips_indexing(
+    evaluation_runtime: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = evaluation_runtime
+    runtime.config["search"]["include_bm25_baseline"] = True
+    assert generate_evals.main() == 0
 
-    assert not utils.colbert_embeddings_exist("broken", tmp_path)
+    evals_dir = Path(runtime.config["evals"]["cache_dir"])
+    result_files = sorted(evals_dir.glob("*.json"))
+    assert len(result_files) == 4
+    reads: list[Path] = []
+    indexed: list[object] = []
+    load_payload = utils._load_cache_payload
+
+    def record_read(path: Path, cache_key: str) -> dict[str, Any]:
+        if path.parent == evals_dir:
+            reads.append(path)
+        return load_payload(path, cache_key)
+
+    monkeypatch.setattr(utils, "_load_cache_payload", record_read)
+    monkeypatch.setattr(
+        generate_evals, "index_weaviate_documents", lambda *args: indexed.append(args)
+    )
+
+    assert generate_evals.main() == 0
+    assert sorted(reads) == result_files
+    assert not indexed
 
 
 @pytest.mark.parametrize(
     "array", [np.ones(3), np.array([[np.nan]]), np.array([["text"]])]
 )
-def test_colbert_cache_rejects_invalid_vectors(
+def test_embedding_cache_rejects_invalid_vectors(
     tmp_path: Path, array: np.ndarray
 ) -> None:
-    np.savez(tmp_path / "invalid_colbert.npz", _count=np.array([1]), emb_0=array)
+    np.save(tmp_path / "invalid.npy", array)
 
     with pytest.raises(ValueError, match="embedding|numeric|finite"):
-        utils.load_colbert_embeddings("invalid", tmp_path)
+        utils.load_embeddings("invalid", tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -185,38 +205,23 @@ def test_evaluation_reuses_only_matching_dataset_and_backend_caches(
     assert runtime.closed == [True, True, True]
 
 
-@pytest.mark.parametrize("backend", ["huggingface", "colbert"])
 @pytest.mark.parametrize("invalid", ["count", "dimension"])
 def test_evaluation_recomputes_incompatible_cached_query_embeddings(
-    evaluation_runtime: SimpleNamespace, backend: str, invalid: str
+    evaluation_runtime: SimpleNamespace, invalid: str
 ) -> None:
     runtime = evaluation_runtime
-    if backend == "colbert":
-        runtime.config["embeddings"]["colbert"] = runtime.config["embeddings"].pop(
-            "huggingface"
-        )
     runtime.config["search"]["alpha"] = [1.0]
     assert generate_evals.main() == 0
     assert len(runtime.encoded) == 2
 
     cache_dir = Path(runtime.config["embeddings"]["cache_dir"])
     count, dimension = (1, 3) if invalid == "count" else (2, 2)
-    if backend == "colbert":
-        query_path = next(cache_dir.glob("*queries*_colbert.npz"))
-        np.savez_compressed(
-            query_path,
-            _count=np.array([count]),
-            **{f"emb_{index}": np.ones((2, dimension)) for index in range(count)},
-        )
-    else:
-        query_path = next(cache_dir.glob("*queries*.npy"))
-        np.save(query_path, np.ones((count, dimension)))
+    query_path = next(cache_dir.glob("*queries*.npy"))
+    np.save(query_path, np.ones((count, dimension)))
 
     assert generate_evals.main() == 0
     assert len(runtime.encoded) == 3
     assert runtime.encoded[-1] == ["one", "two"]
-    loader = (
-        utils.load_colbert_embeddings if backend == "colbert" else utils.load_embeddings
+    utils.load_embeddings(
+        query_path.stem, cache_dir, expected_count=2, expected_dimension=3
     )
-    cache_key = query_path.name.removesuffix("_colbert.npz").removesuffix(".npy")
-    loader(cache_key, cache_dir, expected_count=2, expected_dimension=3)
